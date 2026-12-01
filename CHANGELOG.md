@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 (ledger #4607)
+
+Moved to `ikigai-core` 0.5.7 (the core 0.5 cascade; 0.5.7 turns clean reuse on by
+default), and the test-only `ikigai-conformance` to 0.16.0, its release on core 0.5. A
+minor bump: the public API now uses core 0.5 types, so a consumer still on core 0.4
+cannot mix them with this crate. The endpoints behave as before. This crate never
+calls `Invocation::time_left`, so core 0.5.0's change to its meaning (operational time,
+not a corridor's pinned instant) does not reach it.
+
 ## 0.8.1
 
 Fix four places where a request went out, or an error read, differently from what the
