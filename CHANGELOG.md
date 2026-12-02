@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.1 (ledger #4683)
+
+Cacheable GET and HEAD reads stay cached when `ikigai-core` makes a read of
+`Invocation::now()` an uncacheable dependency (ledger #4680, core 0.5.9). Every clock
+read on those paths computes an expiry or a retry deadline, not answer content, so it
+now reads `Invocation::operational_now()`, the kernel's own clock:
+
+- the deadline a freshness window becomes, for a 200 and for a 304 refresh;
+- the time used in place of a missing `Date` header when measuring freshness;
+- the `Retry-After` delay on a 429 or 5xx. A successful response no longer reads the
+  clock for error mapping at all.
+
+On core 0.5.7 nothing changes for a kernel with a clock. Inside a temporal corridor, or
+with a clock attached to the invocation alone, freshness deadlines are now on the
+kernel's clock, which is the clock the cache already judged them on. No change to the
+`ikigai-core` pin; nothing persisted changes.
+
 ## 0.9.0 (ledger #4607)
 
 Moved to `ikigai-core` 0.5.7 (the core 0.5 cascade; 0.5.7 turns clean reuse on by
