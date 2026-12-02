@@ -1050,7 +1050,10 @@ impl Endpoint for HttpEndpoint {
 
         if response.status == 304 && conditional {
             // The body stays in core's cache; drop the transport body unread.
-            let now = inv.now().expect("a stale offer has a kernel clock");
+            // An expiry, not content: the kernel's clock, which keeps the refresh cacheable.
+            let now = inv
+                .operational_now()
+                .expect("a stale offer has a kernel clock");
             let window = freshness_window(&response, inv);
             let mut repr = Representation::revalidated(
                 now.plus_millis(window.unwrap_or(0).saturating_mul(1000)),
@@ -1113,14 +1116,18 @@ impl Endpoint for HttpEndpoint {
 
         // Every other method returns a representation on success and a **typed error** on a
         // non-success status — never the error-page body dressed up as the resource. The one
-        // table ([`status`]); a `Retry-After` HTTP-date is read on the kernel's clock.
-        if let Some(err) =
-            status::response_error(&response, inv.now(), format!("HTTP {}", response.status))
-        {
+        // table ([`status`]); a `Retry-After` HTTP-date is read on the kernel's clock. Only a
+        // non-success status reads it: a retry delay is a deadline, so `operational_now()`.
+        if !(200..=399).contains(&response.status) {
+            let err = status::response_error_for_status(
+                &response,
+                inv.operational_now(),
+                format!("HTTP {}", response.status),
+            );
             if matches!(response.status, 429 | 500..=599) {
                 let retry_after = response
                     .header("retry-after")
-                    .and_then(|value| status::retry_after(value, inv.now()));
+                    .and_then(|value| status::retry_after(value, inv.operational_now()));
                 self.origin_failing(inv, &thread, retry_after);
             }
             return Err(err);
@@ -1461,7 +1468,8 @@ fn with_freshness(
     inv: &Invocation<'_>,
     thread: &str,
 ) -> Representation {
-    match (window, inv.now()) {
+    // The window becomes a deadline on the kernel's clock, not answer content.
+    match (window, inv.operational_now()) {
         (Some(secs), Some(now)) => repr
             .cacheable_until(now.plus_millis(secs.saturating_mul(1000)))
             .depends_on(thread.to_string()),
@@ -1495,14 +1503,17 @@ fn freshness_window(response: &HttpResponse, inv: &Invocation<'_>) -> Option<u64
 
 /// RFC 9111 §4.2.1–4.2.2: explicit expiration takes precedence over heuristics,
 /// including when Expires is invalid or already stale. Use the injected clock
-/// only when the origin supplies no usable Date; never read the host wall clock.
+/// only when the origin supplies no usable Date; never read the host wall clock. That
+/// fallback only measures a lifetime, so it reads the kernel's operational clock.
 fn response_date_freshness(response: &HttpResponse, inv: &Invocation<'_>) -> Option<u64> {
     use std::time::{Duration, UNIX_EPOCH};
 
     let date = response
         .header("date")
         .and_then(|value| httpdate::parse_http_date(value).ok())
-        .or_else(|| UNIX_EPOCH.checked_add(Duration::from_millis(inv.now()?.as_millis())))?;
+        .or_else(|| {
+            UNIX_EPOCH.checked_add(Duration::from_millis(inv.operational_now()?.as_millis()))
+        })?;
     if let Some(expires) = response.header("expires") {
         return Some(
             httpdate::parse_http_date(expires)
@@ -2976,6 +2987,94 @@ mod tests {
                 Some("\"v2\"")
             );
         }
+    }
+
+    /// Ledger #4680: core is making a read of `Invocation::now()` (the
+    /// world clock) an uncacheable dependency. Every clock read on a cacheable GET/HEAD path is
+    /// an expiry or a retry deadline, so it reads `operational_now()`. This pins each path: the
+    /// second read through one kernel is served from the cache, and the deadline still fires.
+    #[test]
+    fn cacheable_reads_stay_cached_and_their_deadlines_still_fire() {
+        const EPOCH_PLUS_MINUTE: &str = "Thu, 01 Jan 1970 00:01:00 GMT";
+        let head = |url: &str| {
+            Request::new(Verb::Exists, Iri::parse("urn:http:head").unwrap())
+                .with_arg("url", ArgRef::Inline(url.as_bytes().to_vec()))
+        };
+        // (case, request, scripted responses, sends before the cached read, deadline in ms)
+        let cases: Vec<(&str, Request, Vec<HttpResponse>, usize, u64)> = vec![
+            (
+                "GET max-age",
+                get("https://example.com/max-age"),
+                vec![response_with(200, &[("Cache-Control", "max-age=60")], "a")],
+                1,
+                60_000,
+            ),
+            (
+                "HEAD max-age",
+                head("https://example.com/head"),
+                vec![response_with(200, &[("Cache-Control", "max-age=60")], "")],
+                1,
+                60_000,
+            ),
+            (
+                "GET Expires without Date",
+                get("https://example.com/expires"),
+                vec![response_with(200, &[("Expires", EPOCH_PLUS_MINUTE)], "b")],
+                1,
+                60_000,
+            ),
+            (
+                "GET refreshed by a 304",
+                get("https://example.com/revalidated"),
+                vec![
+                    response_with(
+                        200,
+                        &[("Cache-Control", "max-age=0"), ("ETag", "\"v1\"")],
+                        "c",
+                    ),
+                    response_with(304, &[("Cache-Control", "max-age=60")], ""),
+                ],
+                2,
+                60_000,
+            ),
+        ];
+        for (name, request, responses, sends, deadline) in cases {
+            let transport = Seq::new(responses);
+            let kernel = Kernel::new(Arc::new(space(transport.clone())))
+                .with_clock(Arc::new(TestClock::at(0)));
+            let cap = Capability::root();
+            let issue = || futures::executor::block_on(kernel.issue(request.clone(), &cap));
+            for _ in 0..sends {
+                issue().unwrap();
+            }
+            assert_eq!(transport.urls().len(), sends, "{name}: origin reached");
+            assert!(kernel.is_cached(&request, &cap), "{name}: stored");
+            issue().unwrap();
+            assert_eq!(transport.urls().len(), sends, "{name}: served from cache");
+            let repr = issue().unwrap();
+            assert_eq!(
+                repr.expiry,
+                ikigai_core::Expiry::At(Time::from_millis(deadline)),
+                "{name}: deadline on the kernel clock"
+            );
+        }
+
+        // The deadlines still fire: past max-age the read reaches the origin again.
+        let transport = Seq::new(vec![response_with(
+            200,
+            &[("Cache-Control", "max-age=60")],
+            "d",
+        )]);
+        let clock = TestClock::at(0);
+        let kernel =
+            Kernel::new(Arc::new(space(transport.clone()))).with_clock(Arc::new(clock.clone()));
+        let cap = Capability::root();
+        let request = get("https://example.com/fires");
+        futures::executor::block_on(kernel.issue(request.clone(), &cap)).unwrap();
+        clock.set(60_001);
+        assert!(!kernel.is_cached(&request, &cap), "expired past max-age");
+        futures::executor::block_on(kernel.issue(request, &cap)).unwrap();
+        assert_eq!(transport.urls().len(), 2, "refetched after the deadline");
     }
 
     #[test]
