@@ -28,6 +28,9 @@ features exist at all.
   serve HTTP as a library feature.
 - The follow-up items in section 5 are filed in the ledger.
 
+**Proposed amendment (2026-12-21), not yet decided:** "Writes under a precondition" in section 2,
+with the inventory row, the behavioral cases and the follow-up items that go with it.
+
 ## How this was read
 
 Everything below was read on 2026-11-21 from the `main` branch of public repositories in the
@@ -87,7 +90,7 @@ S = supported, P = partial, A = absent, n/a = the implementation has no HTTP on 
 | No acceptable type | 406, body lists the served types | serves the default type | 406 (web-lib) | n/a | A | A |
 | `as=` override | S; a repeated `as` is 400 | S | S | S | A | A |
 | ETag and `If-None-Match` to 304 | S: strong content-hash tag | S: `"b3:<hex>"`, weak comparison | S | A | A | A |
-| `If-Match` and 412 | S, plus `If-None-Match: *` for create-only writes | A | S (web-lib) | A: a lost race is `Conflict` | A | A |
+| `If-Match` and 412 | P: strong comparison, plus `If-None-Match: *` for create-only writes; but the check is a separate request from the write, reads only the default view, and answers 500 on a write-only resource | A | P (web-lib) | A: a lost race is `Conflict` | A | A |
 | `Last-Modified`, `If-Modified-Since` | A, on purpose | A | A | A | A | A |
 | HEAD | S: GET without the body, on error paths too | P: an existence check, so its headers differ from GET's | S | n/a | P ex. | P ex. |
 | OPTIONS and `Allow` | S: derived from the declared verbs | P: hard-coded `Allow`; OPTIONS gets 405 | S | n/a | P ex. | P ex. |
@@ -161,10 +164,10 @@ output decides it, the way `range_vectors.json` does.
 
 | Feature | Spec | Proposed rule | Vectorizable |
 |---|---|---|---|
-| PATCH, JSON | RFC 7396 (Merge Patch); RFC 6902 (JSON Patch) with RFC 6901 pointers | Serve both media types. Advertise them in `Accept-Patch` (RFC 5789 section 3.1). An unknown patch type gets 415 with `Accept-Patch`. A failed JSON Patch `test` op gets 409; an unapplicable patch gets 422. Apply under `If-Match` when the client sends one. | Yes. RFC 7396 appendix A and the RFC 6902 examples are ready-made cases. |
+| PATCH, JSON | RFC 7396 (Merge Patch); RFC 6902 (JSON Patch) with RFC 6901 pointers | Serve both media types. Advertise them in `Accept-Patch` (RFC 5789 section 3.1). An unknown patch type gets 415 with `Accept-Patch`. A failed JSON Patch `test` op gets 409; an unapplicable patch gets 422. Apply under `If-Match` when the client sends one, and see "Writes under a precondition" below: the read and the write are one step whether or not it does. | Yes. RFC 7396 appendix A and the RFC 6902 examples are ready-made cases. |
 | PATCH, RDF | No IETF standard. Candidates: SPARQL 1.1 Update (`application/sparql-update`), the Solid N3 Patch, RDF Patch. | Pick one format for graph resources and state it in `Accept-Patch`. SPARQL Update is the least new surface, because the hosts already speak SPARQL. | Yes, as graph in, patch in, graph out (compare isomorphic). |
 | Content negotiation | RFC 9110 sections 12.4 and 12.5.1 | Rank by q, then specificity. q=0 excludes. When nothing matches, answer 406 with the served types listed, except for a browser navigation that sent `*/*`. `as=` beats `Accept`; a repeated `as` is 400. Always send `Vary: Accept` on a negotiated response. | Yes: an Accept header plus offered types in, chosen type or 406 out. |
-| Conditional requests | RFC 9110 section 13 | Strong comparison for `If-Match` and `If-Range`, weak comparison for `If-None-Match`. Evaluate the preconditions in the order RFC 9110 section 13.2.2 gives. 304 on a safe method, 412 on an unsafe one. Decide whether `Last-Modified` is in or out on purpose, and write the reason down. | Yes: a tag list, current tag and method in, status out. |
+| Conditional requests | RFC 9110 section 13 | Strong comparison for `If-Match` and `If-Range`, weak comparison for `If-None-Match`. Evaluate the preconditions in the order RFC 9110 section 13.2.2 gives. 304 on a safe method, 412 on an unsafe one. For a write, see "Writes under a precondition" below. Decide whether `Last-Modified` is in or out on purpose, and write the reason down. | Yes: a tag list, current tag and method in, status out. |
 | HEAD, OPTIONS, `Allow`, 405 | RFC 9110 sections 9.3.2, 9.3.7, 10.2.1, 15.5.6 | HEAD is GET without the body, with the same headers. OPTIONS answers 204 with `Allow`. Every 405 carries `Allow`. | Mostly. A request-in, response-out harness can pin it. |
 | Caching headers | RFC 9111 | Keep web-lib's mapping (kernel expiry to `Cache-Control`; "never expires" to `no-cache`; credentialed reads `private`) and make it the rule. | Yes: expiry and credential flag in, header out. |
 | Error bodies | RFC 9457 (Problem Details) | Negotiate the error body like any other face: `text/plain` by default, HTML for a browser, `application/problem+json` when asked. `type` is a stable URI per core failure class; `title` is words, never a bare status number. Never echo a credential. | Yes: failure class plus Accept in, status, media type and body fields out. Extends core's failure-class vectors. |
@@ -177,6 +180,70 @@ output decides it, the way `range_vectors.json` does.
 | HTTP Message Signatures | RFC 9421; RFC 9530 (`Content-Digest`) | Sign and verify with `ed25519` and `ecdsa-p256-sha256`, the two algorithms ikigai-sign already has. A shared rule names the covered components (`@method`, `@target-uri`, `content-digest` and so on). | Yes. RFC 9421 appendix B gives test keys and signature bases; Ed25519 output is deterministic. |
 | Compression | RFC 9110 section 8.4 | Decide whether to serve it at all (absent everywhere today). If yes, gzip only, never on credentialed responses that echo secrets (BREACH). | Yes. |
 | Security headers | CSP, `nosniff`, `Referrer-Policy`, HSTS | Keep web-lib's preset as the rule. HSTS only over HTTPS. | Yes. |
+
+### Writes under a precondition (proposed amendment, 2026-12-21)
+
+The conditional-requests rule says how to compare tags. It does not say when the comparison is
+worth anything. Reading web-lib at ikigai-cli `main` on 2026-12-21 found three gaps, and none of
+them is a comparison bug:
+
+- `check_write_precondition` reads the target, compares the tag, and returns. The write is then
+  issued as a second request. Two writers holding the same current tag can both pass the check,
+  and the later write replaces the earlier one.
+- The check reads the target with no `as=`, so it sees the default view. A tag from the JSON view
+  answers 412 although nothing changed.
+- The check issues a Source to the write's own target. A resource that answers only Sink refuses
+  it with an endpoint error, and the client gets 500.
+
+`PATCH` has the first gap without any header: `apply_patch` reads, patches and writes in separate
+requests, so two patches can each start from the same state.
+
+**Rule 1. A precondition holds only where the write checks it.** A resource that people or agents
+edit takes the state it expects as a declared, optional argument, and checks it inside the same
+store update that makes the change. On a mismatch it answers Conflict and writes nothing. The HTTP
+door cannot supply this alone: between its read and its write, another request can land. Without
+such an argument `If-Match` still helps, because it catches an edit that landed before the check,
+but the documentation calls it a narrower window and not a guarantee. The ledger's
+`if_revisit_by=` on a defer already works this way, over every transport.
+
+**Rule 2. `If-Match` is judged against the view the request selects**, the one a GET with the same
+`as=` and `Accept` would answer. RFC 9110 section 13.1.1 compares with the selected
+representation. Making every view carry the same tag is not an option: section 8.8.1 says a strong
+validator is unique across all representations of a resource.
+
+**Rule 3. The value an edit expects is not the `ETag`.** The tag changes when anything in the view
+changes, a new comment on an item included. An editor needs a value that changes when the fields
+being edited change. It is an ordinary field that every view of the resource carries, and the
+client sends it back as the argument in rule 1.
+
+**Rule 4. The status says who stated the condition.** A failed `If-Match` is 412. A failed argument
+is the resource's Conflict, 409. When the door turns an `If-Match` into the argument (below) and
+the write answers Conflict on it, the client stated a header, so it gets 412.
+
+**Rule 5. A resource with no readable view fails `If-Match` with 412, never 500.** It has no current
+representation, so by section 13.1.1 the condition is false. The sentence says the resource
+cannot be read and so cannot be checked. A read that fails for another reason (403, 503) still
+answers its own status.
+
+**Rule 6. A client checks that the guard exists.** A host that predates the argument may ignore it
+and write unguarded. The argument is declared in the resource's Meta, and a client that depends on
+it looks there first.
+
+Two questions for the decision:
+
+1. **Which tags may `If-Match` name?** Recommended: the selected view's tag only, as rule 2 says.
+   The alternative accepts the tag of any current view. It is kinder to a client that reads JSON
+   and writes without saying so, but it costs a read of every view on each guarded write and
+   departs from the evaluation steps in section 13.1.1.
+2. **Does the door turn `If-Match` into the argument?** Recommended: yes, where the resource
+   declares one. The door compares the tag, takes the edit value from that same answer, and sends
+   it with the write, so the header becomes a guarantee for the fields the value covers. This
+   needs a way for a resource to declare which field and argument pair up, which may be a
+   vocabulary term, so it gets a design of its own. Until then rules 1 and 3 already protect a
+   client that sends the argument itself.
+
+What the edit value is (a counter, a revision name, a hash of the edited fields) is each resource's
+choice. The ledger's is ledger #5183.
 
 ## 3. The mechanism
 
@@ -214,6 +281,14 @@ web-lib and web-srv already show within one language.
    starts its server on an ephemeral port. A runner in each language replays the cases over
    real sockets. This is what catches the HEAD and negotiation divergences above, because those
    are wiring bugs, not bugs in a pure function.
+
+   Proposed with the 2026-12-21 amendment: writes under a precondition need this layer too,
+   because a vector of tags and a method cannot show any of the three gaps. The cases are two
+   racing writes with the same expected state (exactly one lands, repeated enough to be
+   meaningful), a tag read from a view that is not the default, and `If-Match` on a write-only
+   resource. The reference set gains an editable resource that takes an expected state, and a
+   write-only one. The racing case needs concurrent requests, which an ordered list cannot
+   express.
 
 **Security-sensitive features are not reimplemented.** OAuth 2, OpenID Connect, DPoP and HTTP
 Message Signatures are each implemented with a maintained library per language, chosen after a
@@ -375,3 +450,14 @@ One item per feature gap and implementation. Each has a title and a short body.
 28. **Design: whether the faces serve HTTP as a library feature.**
     Today they serve only in examples. Decide before the behavioral suite grows a face-side
     runner that people treat as a library.
+
+Proposed with the 2026-12-21 amendment:
+
+29. **ikigai-ledger: a precondition on item edits and closes, checked inside the write.**
+    Rules 1 and 3, including which value to compare. Ledger #5183.
+30. **web-lib: judge `If-Match` against the selected view, and answer 412 on a write-only
+    resource.** Rules 2 and 5, and the README says what the header does not guarantee.
+    Ledger #5184.
+31. **web-lib: carry `If-Match` into the write where the resource declares an expected-state
+    argument, and make PATCH one step.** After question 2 is decided.
+32. **web-lib: the three precondition cases in the behavioral suite.** With item 14.
