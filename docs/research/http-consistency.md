@@ -28,8 +28,10 @@ features exist at all.
   serve HTTP as a library feature.
 - The follow-up items in section 5 are filed in the ledger.
 
-**Proposed amendment (2026-12-21), not yet decided:** "Writes under a precondition" in section 2,
-with the inventory row, the behavioral cases and the follow-up items that go with it.
+**Amendment (2026-12-21):** "Writes under a precondition" in section 2, with the inventory row,
+the behavioral cases and the follow-up items that go with it. Brian, 2026-12-22: its first
+question is decided (`If-Match` names the selected view's tag only, as ikigai-cli PR 805 built in
+`ikigai-web` 0.8.1), and its second is deferred (ledger #5189).
 
 ## How this was read
 
@@ -181,7 +183,7 @@ output decides it, the way `range_vectors.json` does.
 | Compression | RFC 9110 section 8.4 | Decide whether to serve it at all (absent everywhere today). If yes, gzip only, never on credentialed responses that echo secrets (BREACH). | Yes. |
 | Security headers | CSP, `nosniff`, `Referrer-Policy`, HSTS | Keep web-lib's preset as the rule. HSTS only over HTTPS. | Yes. |
 
-### Writes under a precondition (proposed amendment, 2026-12-21)
+### Writes under a precondition (amendment, 2026-12-21)
 
 The conditional-requests rule says how to compare tags. It does not say when the comparison is
 worth anything. Reading web-lib at ikigai-cli `main` on 2026-12-21 found three gaps, and none of
@@ -229,18 +231,24 @@ answers its own status.
 and write unguarded. The argument is declared in the resource's Meta, and a client that depends on
 it looks there first.
 
-Two questions for the decision:
+Two questions, and how each was settled (Brian, 2026-12-22):
 
 1. **Which tags may `If-Match` name?** Recommended: the selected view's tag only, as rule 2 says.
    The alternative accepts the tag of any current view. It is kinder to a client that reads JSON
    and writes without saying so, but it costs a read of every view on each guarded write and
    departs from the evaluation steps in section 13.1.1.
+   **Decided: the selected view's tag only.** `ikigai-web` 0.8.1 does this (ikigai-cli PR 805).
 2. **Does the door turn `If-Match` into the argument?** Recommended: yes, where the resource
    declares one. The door compares the tag, takes the edit value from that same answer, and sends
    it with the write, so the header becomes a guarantee for the fields the value covers. This
    needs a way for a resource to declare which field and argument pair up, which may be a
    vocabulary term, so it gets a design of its own. Until then rules 1 and 3 already protect a
    client that sends the argument itself.
+   **Deferred (ledger #5189)** until the ledger's `if_digest=` has merged (ledger #5187) and the
+   kernel can attach typed metadata to an answer (ledger #4289, #4290). The door should then take
+   the state value from the answer's metadata rather than parse a body, which would teach it each
+   resource's formats. The result is still stricter than the argument alone: the tag is checked
+   first, so a change outside the covered fields (a new comment) still fails `If-Match`.
 
 What the edit value is (a counter, a revision name, a hash of the edited fields) is each resource's
 choice. The ledger's is ledger #5183.
@@ -459,5 +467,5 @@ Proposed with the 2026-12-21 amendment:
     resource.** Rules 2 and 5, and the README says what the header does not guarantee.
     Ledger #5184.
 31. **web-lib: carry `If-Match` into the write where the resource declares an expected-state
-    argument, and make PATCH one step.** After question 2 is decided.
+    argument, and make PATCH one step.** Deferred with question 2 (ledger #5189).
 32. **web-lib: the three precondition cases in the behavioral suite.** With item 14.
