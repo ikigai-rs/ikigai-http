@@ -308,9 +308,16 @@ use url::Url;
 pub mod auth;
 pub mod base64;
 pub mod body;
+pub mod conneg;
+pub mod precondition;
 pub mod range;
 pub mod status;
 pub use body::{HttpBody, DEFAULT_MAX_RESPONSE_BYTES};
+
+/// RFC 9110 §5.6.2 `tchar`.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
 
 /// How long a cacheable read's failure is cached when the origin is failing and says
 /// nothing of when to come back (ledger #2666): a 5xx or a 429 with no usable

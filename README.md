@@ -179,6 +179,19 @@ deprecated names resolve); hold it as an `Arc<dyn Space>`. `endpoints` returns t
 bare `EndpointSpace` without the aliases, and `deprecated_aliases` the rewrite table,
 for a host that wants it at `urn:kernel:aliases` too (`Kernel::with_aliases`).
 
+## Content negotiation and preconditions
+
+`ikigai_http::conneg` selects an offered type for `Accept`, and
+`ikigai_http::precondition` evaluates entity-tag conditions in request order.
+Join repeated field lines with commas before calling either module. Each field
+is limited to 16 KiB and 128 list members, including empty members. An
+oversized `Accept` counts as absent. An oversized `If-Match` fails; an oversized
+`If-None-Match` fails on writes and is ignored on GET and HEAD. Evaluate
+preconditions only after normal request checks would otherwise succeed, and
+apply a write atomically with the state checked. Date conditions are outside
+this tag-only API. `tests/vectors/conneg_vectors.json` and
+`tests/vectors/precondition_vectors.json` record the shared rules.
+
 ## Ranges and bounded response bodies
 
 `ikigai_http::range` is the shared RFC 9110 implementation for `Range`,
