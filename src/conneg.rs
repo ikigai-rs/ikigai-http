@@ -1,7 +1,9 @@
 //! Media type negotiation for `Accept` (RFC 9110 sections 12.4 and 12.5.1).
+//! Join repeated field lines with a comma before calling. Fields over 16 KiB
+//! or 128 list members (including empty members) count as absent.
 
 /// Select an offered media type, preserving its spelling and parameters.
-/// A missing field allows every offer. An empty field or no acceptable offer
+/// A missing or unreadable field allows every offer. No acceptable offer
 /// yields `None` (406). Malformed ranges are ignored.
 ///
 /// The most specific matching range sets each offer's quality, including zero.
@@ -15,9 +17,14 @@
 /// assert_eq!(select(Some("image/*"), &offers), None);
 /// ```
 pub fn select<'a>(accept: Option<&str>, offered: &[&'a str]) -> Option<&'a str> {
-    let ranges: Vec<_> = split_unquoted(accept.unwrap_or("*/*"), ',')
+    let field =
+        accept.filter(|s| s.len() <= 16 * 1024 && split_unquoted(s, ',').take(129).count() <= 128);
+    let mut ranges: Vec<_> = split_unquoted(field.unwrap_or("*/*"), ',')
         .filter_map(Media::parse)
         .collect();
+    if ranges.is_empty() {
+        ranges.push(Media::parse("*/*").unwrap());
+    }
 
     // max_by_key keeps the last equal item, so visit preferred offers last.
     offered
@@ -46,7 +53,12 @@ struct Media<'a> {
 impl<'a> Media<'a> {
     fn parse(input: &'a str) -> Option<Self> {
         let mut parts = split_unquoted(input, ';');
-        let (kind, subtype) = parts.next()?.split_once('/')?;
+        let first = parts.next()?;
+        let (kind, subtype) = if first == "*" {
+            ("*", "*")
+        } else {
+            first.split_once('/')?
+        };
         if !token(kind) || !token(subtype) || (kind == "*" && subtype != "*") {
             return None;
         }
@@ -78,25 +90,31 @@ impl<'a> Media<'a> {
         (self.kind == "*" || self.kind.eq_ignore_ascii_case(offer.kind))
             && (self.subtype == "*" || self.subtype.eq_ignore_ascii_case(offer.subtype))
             && self.params.iter().all(|(name, value)| {
-                offer.params.iter().any(|(key, actual)| {
-                    name.eq_ignore_ascii_case(key)
-                        && (value == actual
+                let actual = offer
+                    .params
+                    .iter()
+                    .find(|(key, _)| name.eq_ignore_ascii_case(key));
+                match actual {
+                    Some((_, actual)) => {
+                        value == actual
                             || (name.eq_ignore_ascii_case("charset")
-                                && value.eq_ignore_ascii_case(actual)))
-                })
+                                && value.eq_ignore_ascii_case(actual))
+                    }
+                    None => name.eq_ignore_ascii_case("charset"),
+                }
             })
     }
 }
 
-// RFC 9110 section 12.4.2 permits at most three fractional digits.
+// Accept common malformed fractions, truncating after three digits.
 fn quality(value: &str) -> Option<u16> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     match whole {
-        "1" if fraction.bytes().all(|b| b == b'0') => Some(1000),
-        "0" => Some(
+        "1" if fraction.bytes().take(3).all(|b| b == b'0') => Some(1000),
+        "0" | "" if whole == "0" || (value.starts_with('.') && !fraction.is_empty()) => Some(
             fraction
                 .bytes()
                 .zip([100, 10, 1])
@@ -155,13 +173,21 @@ mod tests {
 
     #[test]
     fn malformed_weights_do_not_get_default_quality() {
-        for q in ["", ".9", "0.9999", "1.001", "2", "NaN", "0.1;q=1"] {
+        for q in ["", "1.001", "2", "NaN", "0.1;q=1"] {
             let accept = format!("text/plain;q={q}, image/png;q=0.001");
             assert_eq!(
                 select(Some(&accept), &["text/plain", "image/png"]),
                 Some("image/png")
             );
         }
+    }
+
+    #[test]
+    fn common_fraction_spellings_are_accepted() {
+        assert_eq!(quality(".9"), Some(900));
+        assert_eq!(quality("0.9999"), Some(999));
+        assert_eq!(quality("1.0009"), Some(1000));
+        assert_eq!(quality("1.001"), None);
     }
 
     #[test]

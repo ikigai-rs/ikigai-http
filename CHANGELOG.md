@@ -2,6 +2,9 @@
 
 ## 0.9.1 (ledger #4683)
 
+Added shared content negotiation and entity-tag precondition functions and
+RFC 9110 rule vectors, including bounded field parsing (ledger #4235).
+
 Cacheable GET and HEAD reads stay cached when `ikigai-core` makes a read of
 `Invocation::now()` an uncacheable dependency (ledger #4680, core 0.5.9). Every clock
 read on those paths computes an expiry or a retry deadline, not answer content, so it

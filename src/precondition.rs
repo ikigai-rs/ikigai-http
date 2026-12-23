@@ -1,6 +1,9 @@
 //! Entity-tag preconditions for the selected representation (RFC 9110 section 13).
 //! Date conditions require a reliable modification time and are outside this
 //! tag-only check. A writer must check the same state it changes atomically.
+//! Join repeated field lines with a comma before calling. Each field is limited
+//! to 16 KiB and 128 list members, including empty members. Over the limit,
+//! If-Match fails, If-None-Match fails on writes and is ignored on GET or HEAD.
 
 /// The selected representation can exist without an ETag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,38 +14,70 @@ pub enum Current<'a> {
     Tagged(&'a str),
 }
 
-/// Evaluate `If-Match` before `If-None-Match` after normal request checks
-/// (RFC 9110 section 13.2.2). Returns 200 to proceed with the method, leaving
-/// its actual success status to the caller. Stop on 304 (Not Modified) or
-/// 412 (Precondition Failed).
+/// The condition that prevented the request from proceeding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Header {
+    IfMatch,
+    IfNoneMatch,
+}
+
+/// The result of evaluating the tag preconditions.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Proceed,
+    NotModified,
+    Failed(Header),
+}
+
+impl Outcome {
+    /// Return the response status for a stopped request, or `None` to proceed.
+    pub fn status(self) -> Option<u16> {
+        match self {
+            Self::Proceed => None,
+            Self::NotModified => Some(304),
+            Self::Failed(_) => Some(412),
+        }
+    }
+}
+
+/// Evaluate only after normal request checks would otherwise succeed (section
+/// 13.2.1). For example, a missing GET is answered 404 before this check.
+/// If-Match is evaluated before If-None-Match (section 13.2.2).
 ///
 /// ```
-/// use ikigai_http::precondition::{evaluate, Current};
+/// use ikigai_http::precondition::{evaluate, Current, Header, Outcome};
 /// let current = Current::Tagged("\"v1\"");
-/// assert_eq!(evaluate("GET", current, None, Some("W/\"v1\"")), 304);
-/// assert_eq!(evaluate("PUT", current, Some("W/\"v1\""), None), 412);
+/// assert_eq!(evaluate("GET", current, None, Some("W/\"v1\"")), Outcome::NotModified);
+/// assert_eq!(evaluate("PUT", current, Some("W/\"v1\""), None), Outcome::Failed(Header::IfMatch));
 /// ```
 pub fn evaluate(
     method: &str,
     current: Current<'_>,
     if_match: Option<&str>,
     if_none_match: Option<&str>,
-) -> u16 {
-    // These methods do not select or modify a representation (section 13.2.1).
+) -> Outcome {
     if matches!(method, "CONNECT" | "OPTIONS" | "TRACE") {
-        return 200;
+        return Outcome::Proceed;
     }
-    if if_match.is_some_and(|list| !matches_list(list, current, strong_eq)) {
-        return 412;
+    if if_match.is_some_and(|list| !matches_list(list, current, strong_eq).0) {
+        return Outcome::Failed(Header::IfMatch);
     }
-    if if_none_match.is_some_and(|list| matches_list(list, current, weak_eq)) {
-        return if matches!(method, "GET" | "HEAD") {
-            304
-        } else {
-            412
-        };
+    if let Some(list) = if_none_match {
+        let (matched, invalid) = matches_list(list, current, weak_eq);
+        let read = matches!(method, "GET" | "HEAD");
+        if !read && invalid {
+            return Outcome::Failed(Header::IfNoneMatch);
+        }
+        if matched {
+            return if read {
+                Outcome::NotModified
+            } else {
+                Outcome::Failed(Header::IfNoneMatch)
+            };
+        }
     }
-    200
+    Outcome::Proceed
 }
 
 /// Strong comparison requires two identical, non-weak entity tags (section 8.8.3.2).
@@ -68,23 +103,40 @@ pub(crate) fn is_opaque_tag(value: &str) -> bool {
         })
 }
 
-fn matches_list(list: &str, current: Current<'_>, compare: fn(&str, &str) -> bool) -> bool {
-    if list.trim_matches([' ', '\t']) == "*" {
-        return current != Current::Missing;
+fn matches_list(list: &str, current: Current<'_>, compare: fn(&str, &str) -> bool) -> (bool, bool) {
+    if list.len() > 16 * 1024 {
+        return (false, true);
     }
-    let Current::Tagged(tag) = current else {
-        return false;
-    };
-    // Unlike quoted strings, opaque tags can contain commas and literal
-    // backslashes, but never an escaped double quote (section 8.8.3).
+    if list.trim_matches([' ', '\t']) == "*" {
+        return (current != Current::Missing, false);
+    }
+    // Opaque tags can contain commas, but never an escaped double quote.
     let mut quoted = false;
-    list.split(|c| {
+    let mut matched = false;
+    let mut invalid = false;
+    let mut count = 0;
+    for item in list.split(|c| {
         if c == '"' {
             quoted = !quoted;
         }
         c == ',' && !quoted
-    })
-    .any(|item| compare(item.trim_matches([' ', '\t']), tag))
+    }) {
+        count += 1;
+        if count > 128 {
+            return (false, true);
+        }
+        let item = item.trim_matches([' ', '\t']);
+        if item.is_empty() {
+            continue;
+        }
+        let opaque = item.strip_prefix("W/").unwrap_or(item);
+        if !is_opaque_tag(opaque) {
+            invalid = true;
+        } else if let Current::Tagged(tag) = current {
+            matched |= compare(item, tag);
+        }
+    }
+    (matched, invalid)
 }
 
 #[cfg(test)]
@@ -93,9 +145,18 @@ mod tests {
 
     #[test]
     fn wildcard_tests_existence_even_without_a_validator() {
-        assert_eq!(evaluate("PUT", Current::Untagged, Some("*"), None), 200);
-        assert_eq!(evaluate("PUT", Current::Untagged, None, Some("*")), 412);
-        assert_eq!(evaluate("PUT", Current::Untagged, Some("\"\""), None), 412);
+        assert_eq!(
+            evaluate("PUT", Current::Untagged, Some("*"), None),
+            Outcome::Proceed
+        );
+        assert_eq!(
+            evaluate("PUT", Current::Untagged, None, Some("*")),
+            Outcome::Failed(Header::IfNoneMatch)
+        );
+        assert_eq!(
+            evaluate("PUT", Current::Untagged, Some("\"\""), None),
+            Outcome::Failed(Header::IfMatch)
+        );
     }
 
     #[test]

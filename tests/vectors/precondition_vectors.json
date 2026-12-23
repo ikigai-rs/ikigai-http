@@ -1,5 +1,5 @@
 {
-  "about": "Hand-written from RFC 9110. Null means no selected representation or an absent field. A 200 means proceed with the otherwise successful request.",
+  "about": "Hand-written from RFC 9110. exists distinguishes a missing representation from one without an ETag; null fields are absent. Date conditions are out of scope. Evaluate only when the request would otherwise succeed (section 13.2.1); a GET of a missing resource is a 404 first. A 200 means proceed.",
   "version": 1,
   "cases": [
     {
@@ -9,7 +9,8 @@
       "current": "\"v1\"",
       "if_match": "W/\"v1\"",
       "if_none_match": null,
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "no-conditions",
@@ -18,7 +19,8 @@
       "current": "\"v1\"",
       "if_match": null,
       "if_none_match": null,
-      "expect": 200
+      "expect": 200,
+      "exists": true
     },
     {
       "name": "strong-match-later-in-list",
@@ -27,7 +29,8 @@
       "current": "\"v2\"",
       "if_match": "W/\"v2\", \"v1\",\t\"v2\"",
       "if_none_match": null,
-      "expect": 200
+      "expect": 200,
+      "exists": true
     },
     {
       "name": "weak-current-cannot-match-strongly",
@@ -36,7 +39,8 @@
       "current": "W/\"v1\"",
       "if_match": "\"v1\"",
       "if_none_match": null,
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "identical-weak-tags-fail-if-match",
@@ -45,7 +49,8 @@
       "current": "W/\"v1\"",
       "if_match": "W/\"v1\"",
       "if_none_match": null,
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "opaque-tag-is-case-sensitive",
@@ -54,7 +59,8 @@
       "current": "\"abc\"",
       "if_match": "\"ABC\"",
       "if_none_match": null,
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "any-existing-representation",
@@ -63,7 +69,8 @@
       "current": "W/\"old\"",
       "if_match": " * ",
       "if_none_match": null,
-      "expect": 200
+      "expect": 200,
+      "exists": true
     },
     {
       "name": "no-selected-representation",
@@ -72,7 +79,8 @@
       "current": null,
       "if_match": "*",
       "if_none_match": null,
-      "expect": 412
+      "expect": 412,
+      "exists": false
     },
     {
       "name": "missing-cannot-match-explicit-tag",
@@ -81,7 +89,8 @@
       "current": null,
       "if_match": "\"old\"",
       "if_none_match": null,
-      "expect": 412
+      "expect": 412,
+      "exists": false
     },
     {
       "name": "weak-candidate-in-list",
@@ -90,7 +99,8 @@
       "current": "\"v2\"",
       "if_match": null,
       "if_none_match": "\"v1\", W/\"v2\"",
-      "expect": 304
+      "expect": 304,
+      "exists": true
     },
     {
       "name": "weak-current-on-head",
@@ -99,7 +109,8 @@
       "current": "W/\"v1\"",
       "if_match": null,
       "if_none_match": "\"v1\"",
-      "expect": 304
+      "expect": 304,
+      "exists": true
     },
     {
       "name": "weak-comparison-on-write",
@@ -108,7 +119,8 @@
       "current": "W/\"v1\"",
       "if_match": null,
       "if_none_match": "W/\"v1\"",
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "options-ignores-preconditions",
@@ -117,7 +129,8 @@
       "current": "\"v1\"",
       "if_match": null,
       "if_none_match": "\"v1\"",
-      "expect": 200
+      "expect": 200,
+      "exists": true
     },
     {
       "name": "different-tag-allows-transfer",
@@ -126,7 +139,8 @@
       "current": "\"v3\"",
       "if_match": null,
       "if_none_match": "\"v1\", W/\"v2\"",
-      "expect": 200
+      "expect": 200,
+      "exists": true
     },
     {
       "name": "create-only-existing",
@@ -135,7 +149,8 @@
       "current": "\"v1\"",
       "if_match": null,
       "if_none_match": "*",
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "create-only-missing",
@@ -144,7 +159,8 @@
       "current": null,
       "if_match": null,
       "if_none_match": "*",
-      "expect": 200
+      "expect": 200,
+      "exists": false
     },
     {
       "name": "wildcard-on-get",
@@ -153,7 +169,8 @@
       "current": "\"v1\"",
       "if_match": null,
       "if_none_match": "*",
-      "expect": 304
+      "expect": 304,
+      "exists": true
     },
     {
       "name": "quoted-star-is-literal",
@@ -162,7 +179,8 @@
       "current": "\"v1\"",
       "if_match": null,
       "if_none_match": "\"*\"",
-      "expect": 200
+      "expect": 200,
+      "exists": true
     },
     {
       "name": "comma-in-opaque-tag",
@@ -171,7 +189,8 @@
       "current": "\"a,b\"",
       "if_match": null,
       "if_none_match": "W/\"a,b\", \"other\"",
-      "expect": 304
+      "expect": 304,
+      "exists": true
     },
     {
       "name": "empty-opaque-tag",
@@ -180,7 +199,8 @@
       "current": "\"\"",
       "if_match": null,
       "if_none_match": "W/\"\"",
-      "expect": 304
+      "expect": 304,
+      "exists": true
     },
     {
       "name": "if-match-fails-before-cache-check",
@@ -189,7 +209,8 @@
       "current": "\"v2\"",
       "if_match": "\"v1\"",
       "if_none_match": "\"v2\"",
-      "expect": 412
+      "expect": 412,
+      "exists": true
     },
     {
       "name": "if-match-passes-then-cache-check-fails",
@@ -198,7 +219,8 @@
       "current": "\"v2\"",
       "if_match": "\"v2\"",
       "if_none_match": "W/\"v2\"",
-      "expect": 304
+      "expect": 304,
+      "exists": true
     },
     {
       "name": "both-pass",
@@ -207,6 +229,197 @@
       "current": "\"v2\"",
       "if_match": "*",
       "if_none_match": "\"v1\"",
+      "expect": 200,
+      "exists": true
+    },
+    {
+      "name": "untagged-match-star",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "exists": true,
+      "current": null,
+      "if_match": "*",
+      "if_none_match": null,
+      "expect": 200
+    },
+    {
+      "name": "untagged-match-tag",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "exists": true,
+      "current": null,
+      "if_match": "\"v1\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "untagged-none-star-put",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "PUT",
+      "exists": true,
+      "current": null,
+      "if_match": null,
+      "if_none_match": "*",
+      "expect": 412
+    },
+    {
+      "name": "untagged-none-star-get",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "GET",
+      "exists": true,
+      "current": null,
+      "if_match": null,
+      "if_none_match": "*",
+      "expect": 304
+    },
+    {
+      "name": "untagged-none-tag",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "GET",
+      "exists": true,
+      "current": null,
+      "if_match": null,
+      "if_none_match": "\"v1\"",
+      "expect": 200
+    },
+    {
+      "name": "none-list-0",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "*, *",
+      "expect": 412
+    },
+    {
+      "name": "none-list-1",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "v1",
+      "expect": 412
+    },
+    {
+      "name": "none-list-2",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "\"v0, \"v1\"",
+      "expect": 412
+    },
+    {
+      "name": "none-list-3",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "",
+      "expect": 200
+    },
+    {
+      "name": "none-list-4",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "GET",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "*, \"x\"",
+      "expect": 200
+    },
+    {
+      "name": "none-list-5",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "GET",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "W/W/\"v1\"",
+      "expect": 200
+    },
+    {
+      "name": "none-list-6",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "GET",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "w/\"v1\"",
+      "expect": 200
+    },
+    {
+      "name": "none-list-7",
+      "source": "RFC 9110 section 13.1.2 (ikigai fails malformed writes and ignores malformed read members)",
+      "method": "GET",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "\"a\",\"v1\"",
+      "expect": 304
+    },
+    {
+      "name": "match-list-0",
+      "source": "RFC 9110 section 13.1.1 (ikigai ignores malformed members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": "",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "match-list-1",
+      "source": "RFC 9110 section 13.1.1 (ikigai ignores malformed members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": "*, \"x\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "match-list-2",
+      "source": "RFC 9110 section 13.1.1 (ikigai ignores malformed members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": "v1",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "match-list-3",
+      "source": "RFC 9110 section 13.1.1 (ikigai ignores malformed members)",
+      "method": "PUT",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": ", \"v1\",,",
+      "if_none_match": null,
+      "expect": 200
+    },
+    {
+      "name": "options-ignores-if-match",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "OPTIONS",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": "\"x\"",
+      "if_none_match": null,
+      "expect": 200
+    },
+    {
+      "name": "trace-ignores-if-match",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "TRACE",
+      "exists": true,
+      "current": "\"v1\"",
+      "if_match": "\"x\"",
+      "if_none_match": null,
       "expect": 200
     }
   ]

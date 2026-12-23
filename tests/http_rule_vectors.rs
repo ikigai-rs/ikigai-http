@@ -52,13 +52,70 @@ fn entity_tag_preconditions_in_request_order() {
     ) {
         let status = precondition::evaluate(
             case["method"].as_str().unwrap(),
-            optional(&case, "current").map_or(
-                precondition::Current::Missing,
-                precondition::Current::Tagged,
-            ),
+            if case["exists"].as_bool().unwrap() {
+                optional(&case, "current").map_or(
+                    precondition::Current::Untagged,
+                    precondition::Current::Tagged,
+                )
+            } else {
+                assert!(case["current"].is_null());
+                precondition::Current::Missing
+            },
             optional(&case, "if_match"),
             optional(&case, "if_none_match"),
         );
-        assert_eq!(json!(status), case["expect"], "{}", case["name"]);
+        assert_eq!(
+            json!(status.status().unwrap_or(200)),
+            case["expect"],
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+#[test]
+fn field_limits_apply_at_boundaries() {
+    use precondition::{Current, Header, Outcome};
+    let offer = ["text/plain"];
+    let max_bytes = format!("text/plain;q=0{}", " ".repeat(16 * 1024 - 14));
+    assert_eq!(max_bytes.len(), 16 * 1024);
+    assert_eq!(conneg::select(Some(&max_bytes), &offer), None);
+    assert_eq!(
+        conneg::select(Some(&(max_bytes.clone() + " ")), &offer),
+        Some("text/plain")
+    );
+    let members = format!("text/plain;q=0{}", ",".repeat(127));
+    assert_eq!(conneg::select(Some(&members), &offer), None);
+    assert_eq!(
+        conneg::select(Some(&(members + ",")), &offer),
+        Some("text/plain")
+    );
+
+    let current = Current::Tagged("\"v1\"");
+    let bytes = format!("\"v1\"{}", " ".repeat(16 * 1024 - 4));
+    let members = format!("\"v1\"{}", ",".repeat(127));
+    for (valid, extra) in [(bytes, " "), (members, ",")] {
+        assert_eq!(
+            precondition::evaluate("PUT", current, Some(&valid), None),
+            Outcome::Proceed
+        );
+        let oversized = valid + extra;
+        // The member limit needs another comma; the byte limit needs another byte.
+        assert_eq!(
+            precondition::evaluate("PUT", current, Some(&oversized), None),
+            Outcome::Failed(Header::IfMatch)
+        );
+        assert_eq!(
+            precondition::evaluate("PUT", current, None, Some(&oversized)),
+            Outcome::Failed(Header::IfNoneMatch)
+        );
+        assert_eq!(
+            precondition::evaluate("GET", current, None, Some(&oversized)),
+            Outcome::Proceed
+        );
+        assert_eq!(
+            precondition::evaluate("HEAD", current, None, Some(&oversized)),
+            Outcome::Proceed
+        );
     }
 }
