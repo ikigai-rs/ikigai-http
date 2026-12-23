@@ -1,134 +1,266 @@
 # PATCH for graph resources
 
-Status: design recommendations for Brian, not implemented. The [HTTP consistency
-note](../research/http-consistency.md) chooses SPARQL 1.1 Update and requires atomic PATCH
-and selected-view `If-Match`. This design concerns a resource mapped to one **named** store
-graph G. It does not define PATCH for arbitrary RDF representations or a SPARQL endpoint.
-A resource with domain invariants must validate the resulting graph in the same transaction or
-not offer this operation; a raw graph grant must not bypass its domain rules.
+The [HTTP consistency note, section 2](../research/http-consistency.md) settles the RDF
+format, SPARQL 1.1 Update (`application/sparql-update`). This proposal lets a client patch
+one existing graph using just its URL. The store applies the entire update atomically.
+A separate HTTP `If-Match` check can still race another writer. The final section lists
+the choices that need Brian's approval. No implementation ships with this design.
 
-## Request and scope
+## Resource map and discovery
 
-Advertise `Accept-Patch: application/sparql-update` on a graph resource that supports PATCH,
-including a 415 response to an unsupported patch media type. The body is a UTF-8 SPARQL 1.1
-Update request, not a SPARQL Protocol form or a URL selecting a dataset. An absent or unsupported
-content type gets 415. Use a maintained SPARQL parser and validate the entire parsed request,
-including nested patterns, before executing any operation. Do not scan or rewrite strings:
-keywords can appear in literals, comments, IRIs, and prefixes.
+For example, a host registers the following binding. The names of the metadata fields
+are proposed. The host owns the binding and keeps it stable through the request.
 
-Recommend this deliberately narrow profile of [SPARQL 1.1 Update](https://www.w3.org/TR/sparql11-update/):
-
-- Allow `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, and `DELETE` and/or `INSERT` with
-  `WHERE`; allow multiple operations in order, with standard prefix and base declarations.
-  All data, templates and graph patterns must address G explicitly through `GRAPH <G>` or,
-  where SPARQL permits it, `WITH <G>`. Resolve relative IRIs before the scope check using
-  an explicit `BASE` or the target resource URI as the base. Match the resolved IRI to G
-  exactly; the host's resource-to-G mapping is authoritative, not client input.
-- Reject `LOAD`, `SERVICE` (including `SILENT` and nested occurrences), `CREATE`, `DROP`,
-  `CLEAR`, `COPY`, `MOVE`, and `ADD`. Reject `USING`, `USING NAMED`, graph variables, and
-  any default-graph access or reference to a graph other than G, including in subqueries and
-  `EXISTS`. Reject protocol dataset parameters. This prevents hidden reads and surprising
-  whole-graph operations; deleting all triples remains possible with a scoped `DELETE WHERE`.
-- Follow SPARQL semantics within that profile: a nonmatching `WHERE` and deletion of an
-  absent triple are successful no-ops, not failed tests. Blank nodes in inserted data are fresh;
-  clients cannot address existing blank nodes by their serialization labels. Standard syntax
-  restrictions on blank nodes and variables still apply.
-
-For example, if G is `urn:example:g`, `INSERT DATA { GRAPH <urn:example:g> { <urn:s>
-<urn:p> "v" } }` is allowed. An unqualified `INSERT DATA { <urn:s> <urn:p> "v" }` is
-rejected: the store update's default graph is not G. No implicit wrapping changes the meaning
-of a standard request.
-
-## Authority, transaction and preconditions
-
-Invoke `urn:iki:store:graph-update` with `graph=G` and the validated body, under the caller's
-capability. Require `urn:cap:store:write:graph:<G>`; updates with `WHERE` also require
-`urn:cap:store:read:graph:<G>` (or the store's broad read grant). An `If-Match` evaluation
-also requires authority to read the selected representation. Do not elevate a write-only caller
-to perform a read, reveal counts, or fall back to the broad update door. Authorization failures
-precede graph-dependent results and follow the host's normal denial policy.
-
-The [store interface at ccb88c3](https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/README.md#-a-per-graph-write-scope-urncapstorewritegraphiri)
-confines and commits a scoped update as one transaction. Its current `graph-update` interface
-has no expected-state argument. Its default graph is not G, and older released versions can
-silently no-op some out-of-scope deletions and reads; the profile validation is therefore required
-independently of store version. Store confinement remains a second boundary, not a substitute for
-profile validation.
-
-Evaluate HTTP preconditions in RFC 9110 order. `If-Match` uses strong comparison against the
-selected representation, including `*`; a resource without a readable representation fails it
-with 412. Other read failures keep their own status. The validator check, profile execution,
-invariant validation, and commit must share one serialization point against **all** writers of G.
-Two concurrent requests with the same tag must not both commit if the first changes the selected
-representation. Even without `If-Match`, apply the whole request atomically against one state;
-no reader sees an intermediate operation, and any failure rolls back all operations.
-
-A separate HTTP read followed by today's store update does not provide this guarantee. Require a
-store-supported transaction or expected-state guard covering the selected representation and its
-dependencies, checked at commit. Coordinate with the deferred general header-to-guard design in
-ledger #5189; do not assume it is already settled. Until this integration exists, do not advertise
-this PATCH profile as available: reject it before mutation rather than claim a conditional write
-is atomic. A successful commit returns 204 with no body; return a new ETag only if it is computed
-for the selected representation after commit. Apply normal PATCH cache invalidation rules.
-
-## Failures and budgets
-
-| Condition | Response | Effect |
+| Resource or operation | Host binding | Required authority |
 |---|---|---|
-| Invalid UTF-8 or malformed SPARQL | 400 | No change. |
-| Unsupported media type | 415 and `Accept-Patch` | No change. |
-| Valid SPARQL outside the profile or an invariant-violating result | 422 | No change; describe the rule without echoing graph data or credentials. |
-| `If-Match` false, including a commit-time race on that header | 412 | No change. |
-| An independently supplied resource state condition fails, or a concurrent change prevents an unconditional commit | 409 | No change; distinguish this from a false header. |
-| Body exceeds the limit | 413 | No change, including for a streamed body. |
-| Evaluation exceeds its budget | 422 | No change; say the operation exceeded its budget. A full queue or unavailable store is 503, not a semantic conflict. |
+| `https://example.org/graphs/notes` | Resource Meta declares `kind=graph`, `graph=urn:example:notes` (G) and its patch formats | Normal route access to discover formats. Only authorized readers see G in Meta. |
+| GET or HEAD at that URL | Source for G, for example `urn:iki:store:graph-construct` with `graph=G`, serving Turtle (`text/turtle`) or N-Triples (`application/n-triples`) | `urn:cap:store:read:graph:urn:example:notes` |
+| PATCH at that URL | Sink adapter calls `urn:iki:store:graph-update` once with `graph=G` and the update as `content` | `urn:cap:store:write:graph:urn:example:notes` plus the read grant above for this existing-only HTTP resource |
 
-A `WHERE` matching no rows is not 409: SPARQL Update has no JSON Patch `test` operation.
-A 422 budget refusal is a deterministic policy response to this request, not a promise that the
-same workload always takes the same time. Use the normal negotiated error representation and
-never return a partial success. See [RFC 5789 sections 2 and 2.2](https://www.rfc-editor.org/rfc/rfc5789#section-2)
-for atomicity and PATCH error handling.
+Take G only from trusted routing metadata. Reject protocol dataset selectors in the URL
+(400). A client can send an unqualified patch without knowing G. To use an explicit name,
+read the resource's Meta through the host's catalog by URL. For direct identification the
+host can publish the target URL itself as G. For indirect identification, never guess G
+from the URL. Hosts that keep G private can omit it from public descriptions.
 
-Recommend a 1 MiB limit on decoded request bytes, enforced while streaming and before parsing,
-and a 5 second total deadline from admission through commit, including queueing and validation.
-Hosts may set lower limits; larger limits require explicit host configuration, never a client
-parameter that raises them. Use the store's algebra, scoped-copy, execution and concurrency bounds
-as additional ceilings, not substitutes for the HTTP body limit. Store main documents a default
-250,000-quad scoped copy bound and a 5 second execution budget; the copy bound does not apply
-to every write-only operation, and a timed-out evaluator can continue consuming a bounded worker
-after responding. A timeout must prevent a later commit, including after client disconnect; a
-transport timeout alone is insufficient. Bound decompression and parsing as well as execution,
-and reject content encodings the host cannot bound. Memory and parser costs need implementation
-measurement before the recommended limits are approved.
+The [store's scoped write](https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/README.md#L236-L316)
+requires `urn:cap:store:write:graph:<G>` and, for any `WHERE`, also
+`urn:cap:store:read:graph:<G>` or broad read. The HTTP adapter additionally requires read
+even for data-only edits because 404 discloses existence. Authorize before looking it up.
+Use the caller's grants throughout. Never retry through the broad update endpoint.
+A domain resource whose invariants the transaction cannot enforce must omit this format.
+
+[ikigai-cli PR 810](https://github.com/ikigai-rs/ikigai-cli/pull/810) advertises JSON
+Merge Patch on the strength of Sink alone. Replace that inference for declared resources
+with the formats their adapters actually implement. Use the same list on OPTIONS and
+patch media-type errors, following [RFC 5789 section 3.1](https://www.rfc-editor.org/rfc/rfc5789#section-3.1).
+
+| Declared editing support | Response header |
+|---|---|
+| Graph only, including a Turtle graph | `Accept-Patch: application/sparql-update` |
+| JSON Merge Patch only | `Accept-Patch: application/merge-patch+json` |
+| Both adapters for the same resource | `Accept-Patch: application/merge-patch+json, application/sparql-update` |
+| Neither | Omit the header and PATCH from Allow. |
+
+Dispatch on patch Content-Type. Offer both only if the JSON adapter can atomically edit a
+defined JSON model of the same state and preserve its invariants. A JSON serialization
+alone does not qualify. Never apply Merge Patch to Turtle.
+
+## Update profile
+
+[Graph Store HTTP Protocol section 5.7](https://www.w3.org/TR/sparql11-http-rdf-update/#http-patch)
+is informative. It describes PATCH with SPARQL Update for the graph identified "directly
+or indirectly" by the request and suggests 422 for changing another graph or multiple
+graphs. [SPARQL 1.1 Update section 2](https://www.w3.org/TR/sparql11-update/#graphStore)
+allows the service to override the default graph. For this request G is the default and
+the only addressable named graph. Both examples below insert the same triple.
+
+```sparql
+INSERT DATA { <urn:s> <urn:p> "v" }
+```
+
+```sparql
+INSERT DATA { GRAPH <urn:example:notes> { <urn:s> <urn:p> "v" } }
+```
+
+1. Parse the full UTF-8 Update document at the HTTP door in web-lib. Allow standard
+   `BASE` and `PREFIX`. Supply the absolute target URI as the initial base, honor explicit
+   declarations, and compare resolved graph IRIs exactly to G. An IRI used as a subject,
+   predicate or object does not select a graph.
+2. Allow `INSERT DATA`, `DELETE DATA`, `DELETE WHERE` and `DELETE` and/or `INSERT` with
+   `WHERE`, in order. Allow `GRAPH <G>` and `WITH <G>` where legal. Allow a single
+   `USING <G>` per modify operation. Like `WITH <G>` it supplies G for bare reads, but
+   it sets only the query dataset and leaves its named graph set empty. Preserve that
+   distinction, including an empty match for `GRAPH <G>` in that dataset. Templates
+   still target G. Refuse repeated `USING`, `USING NAMED` and any other dataset.
+3. Reject graph variables and every other graph name in data, templates and patterns,
+   even in an unreachable branch. Walk subqueries, paths, expressions, `EXISTS` and
+   `NOT EXISTS`. Reject all `SERVICE` and `LOAD`, including `SILENT`, and all `CREATE`,
+   `CLEAR`, `DROP`, `COPY`, `MOVE` and `ADD`. Limit syntax to 1.1. Exclude `LATERAL`,
+   RDF 1.2 terms and other extensions even when the store build accepts them.
+4. A syntactically valid request with no operations (empty, comments or prologue only)
+   fails the profile with 422. A permitted operation that changes nothing succeeds.
+   Deleting a missing triple, inserting a duplicate or matching no rows is a no-op.
+   Inserted blank nodes are fresh. Serialization labels cannot name existing blank nodes.
+
+### What the parsers must preserve
+
+Use a maintained parser with access to source productions as well as the resolved
+algebra. [spargebra's grammar](https://docs.rs/crate/spargebra/0.4.8/source/src/parser.rs)
+lowers transfers into other operations and emits none for equal endpoints. Its operation
+enum cannot identify `COPY`, `MOVE` or `ADD`. Reject each at the syntax stage, even
+`COPY <G> TO <G>` between two valid inserts. Preserve graph references even in empty
+blocks. Recognize the store extensions above so they get a profile refusal (422).
+Require a syntax-aware parser hook or lossless syntax tree before enabling this
+profile. Keyword searches would reject harmless comments, literals and prefixed names.
+Check syntax first (400), then profile rules (422).
+
+[Store confinement](https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/src/confine.rs#L409-L435)
+currently refuses bare default reads and deletes. A default insert that escapes is denied.
+Scoped reads already use G as default. The confinement notes explicitly leave that
+change open for updates because previously refused requests have no effects to preserve.
+Add an opt-in mode to graph-update that maps default template and data destinations to G and supplies G for default reads unless a
+dataset clause specifies them. Preserve explicit graph patterns and operate on one
+logical graph throughout the sequence. Keep confinement checks on reads and actual effects.
+
+Today graph-update [parses the text again](https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/src/confine.rs#L225-L245)
+without a base argument. Relative IRIs without a suitable in-document base would fail.
+Add an optional initial base IRI argument in that mode. Pass the identical target URI and
+unchanged body to both parses. Pin compatible grammar versions and test that both resolve
+relative IRIs and explicit overrides identically. Until both options exist, keep the
+adapter disabled. Existing store callers retain their current defaults.
+
+## Request order and outcomes
+
+Use the first applicable stage below. [RFC 9110 sections 13.2.1 and 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)
+put ordinary failures known before processing content ahead of preconditions.
+
+1. Apply normal framing, routing, authentication and method checks. Check grants, then
+   graph existence by named graph membership, including an empty graph. Refuse an absent
+   graph with 404, even with `If-Match: *`. Recheck existence inside the writer transaction
+   so a concurrent drop cannot turn PATCH into creation. Preserve membership when
+   the last triple is deleted.
+2. Reject unsupported content coding, then missing or unsupported media type, then
+   excessive declared length. A framing or body limit already enforced by the transport
+   can fail earlier. Only identity coding is supported.
+3. Check preconditions in RFC order before parsing content. Use the view GET would select
+   with the same `as=` and `Accept`. Compare `If-Match` strongly against any listed tag.
+   A weak tag cannot match. The wildcard needs a current representation. An existing
+   resource with no readable view fails the condition with 412. A denied or unavailable
+   read keeps its own error. A matching `If-None-Match` on PATCH also yields 412.
+4. Bound any remaining streamed bytes, validate UTF-8, parse, then check the profile.
+   Thus an unsupported type beats a stale tag, and a stale tag beats malformed SPARQL
+   or a forbidden operation. Check the entire sequence before invoking the store.
+5. Execute once under the store writer. All operations see earlier changes in order.
+   Commit together or roll back together, with no intermediate state visible. Invalidate
+   affected cached views on success. Return 204 without counts or a body. Omit ETag
+   unless it represents the committed selected view.
+
+The separate tag read catches a change already visible at step 3. Two writers can both
+pass it and commit in turn. Even without a header, graph-update already makes the patch
+itself atomic. Never split it into HTTP read, local edit and replacement. If a future
+guard compares an expected state inside the transaction, preserve who supplied it.
+
+| Condition | Response | Where decided |
+|---|---|---|
+| Missing grant or an insert that escapes G at execution | 403 | Kernel `Denied` |
+| Absent named graph | 404 | Lookup or transactional `NotFound` |
+| Unsupported Content-Encoding | 415 with `Accept-Encoding: identity` | HTTP door, [RFC 9110 section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3) |
+| Missing or unsupported Content-Type | 415 with the resource's `Accept-Patch` | HTTP door |
+| Too many request bytes | 413 | HTTP body limit |
+| False HTTP precondition, including a future header-derived guard mismatch | 412 | HTTP door |
+| Invalid UTF-8 or malformed update | 400 | HTTP door |
+| Well-formed update outside this profile, including an explicit outside insert | 422 | HTTP door returns a local validation response before dispatch |
+| Store rejects an outside or default read or delete, LOAD, SERVICE, scoped-copy size, join, algebra or nesting bound | 400 | Kernel `InvalidArgument` |
+| Independent resource state argument fails | 409 | Kernel `Conflict`. This profile introduces no such argument. |
+| Evaluation budget exhausted | 422 | Kernel `OverBudget` |
+| Writer wait exhausts the budget | 504 | Kernel `Timeout` |
+| Store unavailable | 503 | Kernel `Unavailable` |
+
+Keep [web-lib's error_status](https://github.com/ikigai-rs/ikigai-cli/blob/3d26f88930dcc3dc37ee9ce901d6b6756eca07ff/crates/ikigai-web/src/lib.rs#L3226-L3241)
+unchanged. Only `OverBudget` maps to 422 there. The earlier profile rejection uses the
+door's negotiated error response directly. Never classify by matching store messages.
+Describe the failed rule in words without quoting graph data or credentials. A nonmatching
+`WHERE` cannot signal 409. See [RFC 5789 section 2.2](https://www.rfc-editor.org/rfc/rfc5789#section-2.2).
+
+## Limits
+
+- **Existing byte limits.** Web-lib defaults to 1 MiB. The store's `MAX_SPARQL_BYTES`
+  is a compile-time 1 MiB ceiling. Cap this route at the lesser of the host limit and
+  1,048,576 bytes, counting streamed bytes before parsing. Raising the HTTP setting cannot
+  raise the store constant. Identity coding and unchanged text keep both counts equal.
+- **Existing store limits.** Retain nesting depth 64, 32 join operands and 1,024 algebra
+  nodes. The configurable scoped-copy bound defaults to 250,000 quads where copying is
+  required for a reader. It is not a limit on every data-only write. The
+  [store budget](https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/README.md#L1239-L1324)
+  defaults to 5 seconds. A host grant `urn:cap:store:budget:<ms>` can raise it per caller
+  up to 120 seconds. A request can only lower it.
+- **Proposed HTTP work limit.** Start a 5-second clock after body receipt for validation
+  and execution. Keep the transport's body timeout separate. Bound parser nesting before
+  recursion, limit concurrent parses and charge validation time against the clock. On
+  validation timeout return a local 422 without dispatch. Pass only the remaining time
+  as a store budget, subject to any lower caller limit. A larger grant alone cannot
+  extend this route's deadline. Require a writer-side deadline check before commit.
+  A timed-out worker may still consume a bounded slot, but must never commit later.
+  Measure peak memory and concurrent latency before rollout.
 
 ## Verification plan
 
-Hand-write versioned ASCII, LF-only rule vectors in `ikigai-http/tests/vectors/`, each citing the
-relevant specification section or this profile. Each success case supplies graph G, graph in,
-patch and graph out; parse RDF and compare graphs by isomorphism, not serialized blank-node
-labels or triple order. Include insert, delete, delete/insert, ordered multi-operation update,
-nonmatching `WHERE`, duplicate insert, blank nodes, prefixes and resolved relative IRIs. Failure
-cases state status and unchanged graph: malformed input, each rejected operation, nested
-`SERVICE`, other/default/variable graph, and a valid first operation followed by an invalid one.
-Include literals and comments containing forbidden keywords to catch text-based validation.
+Hand-write `tests/vectors/rdf_patch_vectors.json` in ikigai-http following
+[auth_vectors.json](../../tests/vectors/auth_vectors.json), with `version` 1, ASCII using
+Unicode escapes, LF only and a source section per case. Each case names the target URI,
+G, graph in (N-Triples), patch text and expected graph out. For example, under SPARQL
+Update section 3.1.1, start with an empty existing graph, apply
+`INSERT DATA { _:a <urn:p> "v" }` and expect `_:b <urn:p> "v" .`. Compare parsed graphs
+by isomorphism, preserving shared blank-node identity while ignoring labels and line order.
+On refusal name the rule and require unchanged G and an unchanged neighboring graph.
 
-The serving-only vectors and real-socket request/response suite belong in web-lib, not this client
-repository. Exercise 415 and `Accept-Patch`, missing grants, `If-Match` strong/weak/list/`*`,
-selected views and write-only resources, 409 versus 412 versus 422, byte boundaries, timeouts,
-and rollback. Race two same-tag requests and race an unconditional patch with another writer;
-assert no lost updates, no intermediate graph and no late commit after a timeout. Test the store
-version and every writer path used by the host, including domain validation and cache invalidation.
-These are proposed tests, not results of an implementation.
+Cover all allowed forms, ordered updates, no matches, duplicate inserts, fresh blank nodes,
+prefixes, relative IRIs, explicit BASE, WITH and USING datasets. Include malformed syntax,
+empty requests, every excluded form, nested SERVICE, identity transfers amid valid edits,
+keywords in comments and literals, and an invalid last operation after a valid first one.
+Keep serving-only vectors and real-socket tests in web-lib. These are proposed checks.
+
+## Build items
+
+| Item and repository | Depends on | Acceptance test |
+|---|---|---|
+| 1. Write shared rule vectors in ikigai-http | Profile decision | Validate version, citations, ASCII and LF. Check isomorphic and non-isomorphic blank-node examples. |
+| 2. Add initial base support in ikigai-store | Base decision | Resolve a relative IRI with and without explicit BASE. Preserve legacy refusal without a base. |
+| 3. Add scoped default mode in ikigai-store | Graph naming decision | Mix bare and explicit writes and reads in one sequence. Test USING and isolation from the real default graph. |
+| 4. Add existing-only and deadline checks in ikigai-store | Existence and budget decisions | Race a drop and expire a queued write. Verify no recreation or late commit. |
+| 5. Add resource declarations in ikigai-cli, web-lib | Discovery decision | OPTIONS and 415 show exactly the declared formats for all four combinations. |
+| 6. Add bounded profile validation in ikigai-cli, web-lib | Item 1 and syntax-preserving parser support | Run vectors, reject lowered transfers and extensions, compare both parsers' resolved names. |
+| 7. Connect PATCH to graph-update in ikigai-cli, web-lib | Items 2 through 6 | Over sockets test grants, absent versus empty, strong, weak, list and wildcard tags, view selection and precedence. |
+| 8. Add behavioral cases in ikigai-cli, web-lib | Item 7 | Exercise the status table, byte boundaries, rollback, cache invalidation and simultaneous writers. Force two tag checks before either commit and document the race. |
+| 9. Add an expected-state argument in ikigai-store | State definition from ledger #5189 | Race two updates on one expected value. One commits and one returns Conflict. |
+| 10. Map conditional headers in ikigai-cli, web-lib | Item 9 and typed answer metadata | Race edits with the same tag over covered state. One succeeds and one gets 412. An independent mismatch gets 409. |
+
+## Upgrade from older versions
+
+This note changes no deployed behavior. Existing graph-update calls keep their defaults.
+On rollout leave undeclared legacy JSON routes on their existing path. Explicitly declare
+graph routes and remove inherited Merge Patch advertising there. Enable SPARQL only after
+the required store options and validator are available. Clients should consult OPTIONS
+again after upgrade. No graph migration is required.
 
 ## Decisions for Brian
 
-1. **Profile:** Recommend the explicit-G data and WHERE forms above, with all graph-management,
-   external access and dataset-selection forms refused. This is narrower than the store API.
-2. **Conditional writes:** Recommend requiring a shared atomic guard before enabling PATCH;
-   coordinate its mapping with #5189 rather than deciding the general metadata mechanism here.
-3. **Status:** Recommend 412 for failed HTTP preconditions, 409 for independent state conflicts,
-   and 422 for valid but disallowed or unapplicable updates and execution-budget exhaustion.
-4. **Limits:** Recommend 1 MiB decoded body and 5 seconds end to end, subject to measurement,
-   plus the store's existing bounds; no client may raise them.
-5. **Authority and verification:** Recommend graph-scoped write, plus read for WHERE or a
-   conditional view, and shared isomorphism vectors plus real-socket behavioral tests.
+1. **How does a patch name G?** Requiring every operation to name G fits today's store
+   but forces URL-only clients to discover it and can expose an internal name. Making G
+   the default while accepting explicit G supports both clients but needs a store option
+   or careful translation of parsed templates and nested reads. Unqualified-only syntax
+   hides G but rejects existing explicit clients and still needs mapping.
+   [Community Solid Server's SparqlUpdatePatcher](https://github.com/CommunitySolidServer/CommunitySolidServer/blob/642e4f037227424d35c296e56030b2370d28d30b/src/storage/patch/SparqlUpdatePatcher.ts#L89-L101)
+   refuses GRAPH in delete and insert clauses. The [Solid Protocol](https://solidproject.org/TR/protocol)
+   requires N3 Patch for RDF documents. SPARQL Update alone does not satisfy it.
+   **Recommend G as default plus explicit G, with a store option.** Translating and
+   serializing at the door risks dataset changes and expansion past the byte limit.
+2. **When can conditional writes ship?** Waiting for a shared guard blocks all graph
+   PATCH, including already atomic unconditional requests. A separate check matches
+   other writes but leaves a race. Refusing conditional PATCH breaks clients that depend
+   on validators. Adding an expected-state argument to graph-update gives atomic comparison
+   but needs a state definition and a way to obtain it from the selected answer. A client
+   can guard changes in WHERE today, but 204 drops counts. A follow-up GET can observe
+   the resulting state without proving a match. Reliable acknowledgment needs a new
+   result contract or a unique marker written by the matching operation and read back.
+   **Recommend shipping the documented separate check** and adding the argument when
+   ledger #5189 can map typed answer metadata, which the kernel does not yet provide.
+3. **Who validates the profile?** Forwarding all syntax to the store avoids duplicate
+   parsing but loses source distinctions and returns 400 or 403 for some profile errors.
+   A dedicated endpoint could centralize parsing but needs a typed profile error and
+   HTTP mapping. **Recommend validation at the HTTP door** for precise 422 responses,
+   accepting a parser dependency, duplicate CPU and memory costs, and version coordination.
+   Keep the narrow 1.1 forms above. Data-only support would lose conditional edits, while
+   vendor extensions would reduce portability.
+4. **May PATCH create a graph?** Creating on insert works for write-only callers but can
+   recreate a deleted resource after a stale edit. **Recommend 404 for absence** and
+   both grants. This costs an existence check and excludes blind writes, but preserves
+   the store's existence privacy and distinguishes an empty graph from a missing one.
+5. **How are formats discovered?** Inferring from Sink is cheap but advertises unusable
+   formats. Inferring from GET media types confuses serialization with edit support.
+   **Recommend explicit per-resource declarations** at the cost of adapter registration.
+6. **Which limits apply?** Store-only limits let privileged jobs run longer but leave the
+   HTTP parse unbounded in time. A shorter fixed cap sheds work sooner but can reject
+   ordinary large graphs. **Recommend the 1 MiB ceiling and shared 5-second work limit**
+   pending measurements, accepting less execution time when validation is expensive.
