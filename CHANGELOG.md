@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add a response compression decision note recommending identity-only responses (ledger #4234).
+
 ## 0.9.1 (ledger #4683)
 
 Cacheable GET and HEAD reads stay cached when `ikigai-core` makes a read of
