@@ -258,7 +258,7 @@ pub fn scheme(value: &str) -> Option<(Scheme<'_>, &str)> {
     let value = value.trim_matches([' ', '\t']);
     let end = value.find([' ', '\t']).unwrap_or(value.len());
     let (name, rest) = value.split_at(end);
-    if name.is_empty() || !name.bytes().all(is_tchar) {
+    if name.is_empty() || !name.bytes().all(crate::is_tchar) {
         return None;
     }
     let scheme = if name.eq_ignore_ascii_case("basic") {
@@ -269,11 +269,6 @@ pub fn scheme(value: &str) -> Option<(Scheme<'_>, &str)> {
         Scheme::Other(name)
     };
     Some((scheme, rest.trim_start_matches([' ', '\t'])))
-}
-
-/// RFC 9110 §5.6.2 `tchar`.
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// Which half of a `Basic` credential broke a rule.

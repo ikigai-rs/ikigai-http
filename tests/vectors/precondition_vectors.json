@@ -1,0 +1,213 @@
+{
+  "about": "Hand-written from RFC 9110. Null means no selected representation or an absent field. A 200 means proceed with the otherwise successful request.",
+  "version": 1,
+  "cases": [
+    {
+      "name": "weak-candidate-cannot-match-strongly",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "current": "\"v1\"",
+      "if_match": "W/\"v1\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "no-conditions",
+      "source": "RFC 9110 section 13.2.2",
+      "method": "GET",
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": null,
+      "expect": 200
+    },
+    {
+      "name": "strong-match-later-in-list",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PATCH",
+      "current": "\"v2\"",
+      "if_match": "W/\"v2\", \"v1\",\t\"v2\"",
+      "if_none_match": null,
+      "expect": 200
+    },
+    {
+      "name": "weak-current-cannot-match-strongly",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "DELETE",
+      "current": "W/\"v1\"",
+      "if_match": "\"v1\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "identical-weak-tags-fail-if-match",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "GET",
+      "current": "W/\"v1\"",
+      "if_match": "W/\"v1\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "opaque-tag-is-case-sensitive",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "current": "\"abc\"",
+      "if_match": "\"ABC\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "any-existing-representation",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "current": "W/\"old\"",
+      "if_match": " * ",
+      "if_none_match": null,
+      "expect": 200
+    },
+    {
+      "name": "no-selected-representation",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "current": null,
+      "if_match": "*",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "missing-cannot-match-explicit-tag",
+      "source": "RFC 9110 section 13.1.1",
+      "method": "PUT",
+      "current": null,
+      "if_match": "\"old\"",
+      "if_none_match": null,
+      "expect": 412
+    },
+    {
+      "name": "weak-candidate-in-list",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "GET",
+      "current": "\"v2\"",
+      "if_match": null,
+      "if_none_match": "\"v1\", W/\"v2\"",
+      "expect": 304
+    },
+    {
+      "name": "weak-current-on-head",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "HEAD",
+      "current": "W/\"v1\"",
+      "if_match": null,
+      "if_none_match": "\"v1\"",
+      "expect": 304
+    },
+    {
+      "name": "weak-comparison-on-write",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "POST",
+      "current": "W/\"v1\"",
+      "if_match": null,
+      "if_none_match": "W/\"v1\"",
+      "expect": 412
+    },
+    {
+      "name": "options-ignores-preconditions",
+      "source": "RFC 9110 section 13.2.1",
+      "method": "OPTIONS",
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "\"v1\"",
+      "expect": 200
+    },
+    {
+      "name": "different-tag-allows-transfer",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "GET",
+      "current": "\"v3\"",
+      "if_match": null,
+      "if_none_match": "\"v1\", W/\"v2\"",
+      "expect": 200
+    },
+    {
+      "name": "create-only-existing",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "PUT",
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "*",
+      "expect": 412
+    },
+    {
+      "name": "create-only-missing",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "PUT",
+      "current": null,
+      "if_match": null,
+      "if_none_match": "*",
+      "expect": 200
+    },
+    {
+      "name": "wildcard-on-get",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "GET",
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "*",
+      "expect": 304
+    },
+    {
+      "name": "quoted-star-is-literal",
+      "source": "RFC 9110 section 13.1.2",
+      "method": "GET",
+      "current": "\"v1\"",
+      "if_match": null,
+      "if_none_match": "\"*\"",
+      "expect": 200
+    },
+    {
+      "name": "comma-in-opaque-tag",
+      "source": "RFC 9110 section 13.1.2 and section 8.8.3",
+      "method": "GET",
+      "current": "\"a,b\"",
+      "if_match": null,
+      "if_none_match": "W/\"a,b\", \"other\"",
+      "expect": 304
+    },
+    {
+      "name": "empty-opaque-tag",
+      "source": "RFC 9110 section 13.1.2 and section 8.8.3",
+      "method": "HEAD",
+      "current": "\"\"",
+      "if_match": null,
+      "if_none_match": "W/\"\"",
+      "expect": 304
+    },
+    {
+      "name": "if-match-fails-before-cache-check",
+      "source": "RFC 9110 section 13.2.2",
+      "method": "GET",
+      "current": "\"v2\"",
+      "if_match": "\"v1\"",
+      "if_none_match": "\"v2\"",
+      "expect": 412
+    },
+    {
+      "name": "if-match-passes-then-cache-check-fails",
+      "source": "RFC 9110 section 13.2.2",
+      "method": "GET",
+      "current": "\"v2\"",
+      "if_match": "\"v2\"",
+      "if_none_match": "W/\"v2\"",
+      "expect": 304
+    },
+    {
+      "name": "both-pass",
+      "source": "RFC 9110 section 13.2.2",
+      "method": "PUT",
+      "current": "\"v2\"",
+      "if_match": "*",
+      "if_none_match": "\"v1\"",
+      "expect": 200
+    }
+  ]
+}

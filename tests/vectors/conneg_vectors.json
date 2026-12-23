@@ -1,0 +1,139 @@
+{
+  "about": "Hand-written from RFC 9110. Null means no Accept field. Choose the highest quality, then the most specific match, then the first offer. Use 406 when no offer is acceptable.",
+  "version": 1,
+  "cases": [
+    {
+      "name": "quality-beats-first-recognized-type",
+      "source": "RFC 9110 section 12.4.2",
+      "accept": "text/plain;q=0.1, text/turtle",
+      "offered": ["text/plain", "text/turtle"],
+      "expect": "text/turtle"
+    },
+    {
+      "name": "absent-means-no-preference",
+      "source": "RFC 9110 section 12.4.1",
+      "accept": null,
+      "offered": ["application/json", "text/html"],
+      "expect": "application/json"
+    },
+    {
+      "name": "present-but-empty",
+      "source": "RFC 9110 section 12.5.1 (empty list) and section 12.4.1",
+      "accept": "",
+      "offered": ["text/html"],
+      "expect": 406
+    },
+    {
+      "name": "no-offers",
+      "source": "RFC 9110 section 12.4.1",
+      "accept": "*/*",
+      "offered": [],
+      "expect": 406
+    },
+    {
+      "name": "no-matching-subtype",
+      "source": "RFC 9110 section 12.5.1",
+      "accept": "application/json",
+      "offered": ["application/ld+json", "text/plain"],
+      "expect": 406
+    },
+    {
+      "name": "any-type-in-server-order",
+      "source": "RFC 9110 section 12.5.1 (ikigai breaks ties in offer order)",
+      "accept": "*/*",
+      "offered": ["text/turtle", "application/json"],
+      "expect": "text/turtle"
+    },
+    {
+      "name": "subtype-wildcard-beats-any-at-equal-quality",
+      "source": "RFC 9110 section 12.5.1",
+      "accept": "*/*, text/*",
+      "offered": ["image/png", "text/plain"],
+      "expect": "text/plain"
+    },
+    {
+      "name": "exact-beats-subtype-wildcard-at-equal-quality",
+      "source": "RFC 9110 section 12.5.1",
+      "accept": "text/*, text/html",
+      "offered": ["text/plain", "text/html"],
+      "expect": "text/html"
+    },
+    {
+      "name": "equal-exact-ranges-use-offer-order",
+      "source": "RFC 9110 section 12.5.1 (ikigai breaks ties in offer order)",
+      "accept": "text/html, text/plain",
+      "offered": ["text/plain", "text/html"],
+      "expect": "text/plain"
+    },
+    {
+      "name": "parameter-breaks-tie",
+      "source": "RFC 9110 section 12.5.1",
+      "accept": "text/plain, text/plain;format=flowed",
+      "offered": ["text/plain", "text/plain;format=flowed"],
+      "expect": "text/plain;format=flowed"
+    },
+    {
+      "name": "specific-quality-overrides-higher-wildcard",
+      "source": "RFC 9110 section 12.5.1",
+      "accept": "text/*;q=0.9, text/plain;q=0.3",
+      "offered": ["text/plain", "text/html"],
+      "expect": "text/html"
+    },
+    {
+      "name": "zero-excludes-even-with-wildcard",
+      "source": "RFC 9110 section 12.5.1 and section 12.4.2",
+      "accept": "text/plain;q=0, */*",
+      "offered": ["text/plain"],
+      "expect": 406
+    },
+    {
+      "name": "specific-exception-to-zero",
+      "source": "RFC 9110 section 12.5.1 and section 12.4.2",
+      "accept": "*/*;q=0, text/turtle;q=0.001",
+      "offered": ["text/html", "text/turtle"],
+      "expect": "text/turtle"
+    },
+    {
+      "name": "case-whitespace-and-thousandths",
+      "source": "RFC 9110 section 12.4.2 and section 12.5.1",
+      "accept": "text/html;q=0.899,\tAPPLICATION/JSON ; Q=0.900",
+      "offered": ["text/html", "application/json"],
+      "expect": "application/json"
+    },
+    {
+      "name": "table-five-flowed-has-default-weight",
+      "source": "RFC 9110 section 12.5.1 (Table 5)",
+      "accept": "text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed, text/plain;format=fixed;q=0.4, */*;q=0.5",
+      "offered": ["text/plain", "text/plain;format=fixed", "image/jpeg", "text/plain;format=flowed"],
+      "expect": "text/plain;format=flowed"
+    },
+    {
+      "name": "table-five-fixed-below-image",
+      "source": "RFC 9110 section 12.5.1 (Table 5)",
+      "accept": "text/*;q=0.3, text/plain;q=0.7, text/plain;format=fixed;q=0.4, */*;q=0.5",
+      "offered": ["text/plain;format=fixed", "image/jpeg"],
+      "expect": "image/jpeg"
+    },
+    {
+      "name": "required-parameter-missing",
+      "source": "RFC 9110 section 12.5.1",
+      "accept": "text/plain;format=flowed",
+      "offered": ["text/plain", "text/plain;format=fixed"],
+      "expect": 406
+    },
+    {
+      "name": "weight-before-quoted-parameter",
+      "source": "RFC 9110 section 12.5.1 (weight in any position)",
+      "accept": "text/plain;q=1.000;CHARSET=\"utf-8\"",
+      "offered": ["text/plain; charset=UTF-8"],
+      "expect": "text/plain; charset=UTF-8"
+    },
+    {
+      "name": "quoted-delimiters-are-data",
+      "source": "RFC 9110 section 12.5.1 and section 5.6.4",
+      "accept": "application/example;profile=\"a,b;c\", text/html;q=0.5",
+      "offered": ["text/html", "application/example;profile=\"a,b;c\""],
+      "expect": "application/example;profile=\"a,b;c\""
+    }
+  ]
+}

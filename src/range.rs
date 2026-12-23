@@ -277,12 +277,7 @@ impl FromStr for IfRange {
             return Err(ParseError::WeakValidator);
         }
         if value.starts_with('"') {
-            if value.len() < 2
-                || !value.ends_with('"')
-                || !value.as_bytes()[1..value.len() - 1]
-                    .iter()
-                    .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
-            {
+            if !crate::precondition::is_opaque_tag(value) {
                 return Err(ParseError::Invalid);
             }
             Ok(Self(Validator::EntityTag(value.to_string())))
