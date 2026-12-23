@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add a response compression decision note recommending identity-only responses (ledger #4234).
+- Add a response compression decision note recommending identity at servers with optional public proxy compression (ledger #4234).
 
 ## 0.9.1 (ledger #4683)
 
