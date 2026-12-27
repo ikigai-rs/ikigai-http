@@ -93,15 +93,15 @@ impl Clock for Moving {
 
 /// A request the base rule covers, at a time inside its window.
 fn request() -> Use<'static> {
-    Use {
-        secret: "github-token",
-        position: Position::Authorization,
-        method: Method::Get,
-        host: "api.github.com",
-        port: 443,
-        path: "/repos/ikigai-rs/ikigai-http/issues",
-        now: Some(millis("2026-12-01T00:00:00Z")),
-    }
+    Use::new(
+        "github-token",
+        Position::Authorization,
+        Method::Get,
+        "api.github.com",
+        443,
+        "/repos/ikigai-rs/ikigai-http/issues",
+        Some(millis("2026-12-01T00:00:00Z")),
+    )
 }
 
 // ---------------------------------------------------------------------------------
@@ -111,10 +111,10 @@ fn request() -> Use<'static> {
 #[test]
 fn the_design_example_parses_and_round_trips() {
     let parsed = rule(&base());
-    assert_eq!(parsed.id, "github-api-read");
-    assert_eq!(parsed.secret, "github-token");
+    assert_eq!(parsed.id(), "github-api-read");
+    assert_eq!(parsed.secret(), "github-token");
     assert_eq!(parsed.secret_iri(), "urn:secret:github-token");
-    assert_eq!(parsed.placement, Placement::Bearer);
+    assert_eq!(parsed.placement(), &Placement::Bearer);
     assert_eq!(covers(&parsed, &request()), Ok(()));
     let again = Rule::from_json(parsed.to_json().as_bytes()).unwrap();
     assert_eq!(again, parsed, "to_json is the text a caller writes");
@@ -160,9 +160,10 @@ fn row_secret_is_a_urn_secret_reference_whose_name_never_starts_with_a_hyphen() 
         assert!(text.contains("secret must be"), "{bad}: {text}");
     }
     let parsed = rule(&base());
-    let other = Use {
-        secret: "other-token",
-        ..request()
+    let other = {
+        let mut r = request();
+        r.secret = "other-token";
+        r
     };
     assert_eq!(covers(&parsed, &other), Err(Uncovered::Secret));
 }
@@ -189,8 +190,8 @@ fn row_placement_is_exactly_one_of_five_forms() {
     ];
     for (text, expected) in forms {
         assert_eq!(
-            rule(&with(base(), "placement", text)).placement,
-            expected,
+            rule(&with(base(), "placement", text)).placement(),
+            &expected,
             "parsed"
         );
     }
@@ -231,9 +232,10 @@ fn row_placement_decides_which_position_a_rule_covers() {
     // Bearer and basic both fill Authorization.
     assert_eq!(covers(&bearer, &request()), Ok(()));
     assert_eq!(covers(&basic, &request()), Ok(()));
-    let at = |position| Use {
-        position,
-        ..request()
+    let at = |position| {
+        let mut r = request();
+        r.position = position;
+        r
     };
     assert_eq!(
         covers(&bearer, &at(Position::Header("X-Api-Key"))),
@@ -259,35 +261,39 @@ fn row_placement_decides_which_position_a_rule_covers() {
 #[test]
 fn row_host_is_exact_and_normalized_as_the_net_acl_normalizes() {
     let parsed = rule(&with(base(), "host", json!("API.GitHub.com.")));
-    assert_eq!(parsed.host, "api.github.com");
+    assert_eq!(parsed.host(), "api.github.com");
     for spelling in ["api.github.com", "API.GITHUB.COM", "api.github.com."] {
-        let r = Use {
-            host: spelling,
-            ..request()
+        let r = {
+            let mut r = request();
+            r.host = spelling;
+            r
         };
         assert_eq!(covers(&parsed, &r), Ok(()), "{spelling}");
     }
     for other in ["github.com", "x.api.github.com", "api.github.com.evil.com"] {
-        let r = Use {
-            host: other,
-            ..request()
+        let r = {
+            let mut r = request();
+            r.host = other;
+            r
         };
         assert_eq!(covers(&parsed, &r), Err(Uncovered::Host), "{other}");
     }
     // An internationalized name compares in its A-label form, as the net ACL does.
     let idn = rule(&with(base(), "host", json!("bücher.de")));
-    assert_eq!(idn.host, "xn--bcher-kva.de");
-    let r = Use {
-        host: "BÜCHER.de",
-        ..request()
+    assert_eq!(idn.host(), "xn--bcher-kva.de");
+    let r = {
+        let mut r = request();
+        r.host = "BÜCHER.de";
+        r
     };
     assert_eq!(covers(&idn, &r), Ok(()));
     // An IP literal in canonical form.
     let ip = rule(&with(base(), "host", json!("[0:0::1]")));
-    assert_eq!(ip.host, "[::1]");
-    let r = Use {
-        host: "[::1]",
-        ..request()
+    assert_eq!(ip.host(), "[::1]");
+    let r = {
+        let mut r = request();
+        r.host = "[::1]";
+        r
     };
     assert_eq!(covers(&ip, &r), Ok(()));
     // Globs are not allowed, and neither is a host that does not parse.
@@ -300,10 +306,11 @@ fn row_host_is_exact_and_normalized_as_the_net_acl_normalizes() {
 #[test]
 fn row_port_defaults_to_443_and_matches_exactly() {
     let default = rule(&without(base(), "port"));
-    assert_eq!(default.port, 443);
-    let r = Use {
-        port: 8443,
-        ..request()
+    assert_eq!(default.port(), 443);
+    let r = {
+        let mut r = request();
+        r.port = 8443;
+        r
     };
     assert_eq!(covers(&default, &r), Err(Uncovered::Port));
     let other = rule(&with(base(), "port", json!(8443)));
@@ -322,9 +329,10 @@ fn row_methods_is_a_non_empty_set_of_method_tokens() {
         (Method::Post, Err(Uncovered::Method)),
         (Method::Delete, Err(Uncovered::Method)),
     ] {
-        let r = Use {
-            method,
-            ..request()
+        let r = {
+            let mut r = request();
+            r.method = method;
+            r
         };
         assert_eq!(covers(&parsed, &r), expected, "{method:?}");
     }
@@ -336,13 +344,17 @@ fn row_methods_is_a_non_empty_set_of_method_tokens() {
         "methods",
         json!(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "PROPFIND", "REPORT", "GET"]),
     ));
-    assert_eq!(every.methods.len(), 8);
+    assert_eq!(every.methods().len(), 8);
 }
 
 #[test]
 fn row_path_is_a_prefix_matched_by_whole_segments_on_both_readings() {
     let parsed = rule(&with(base(), "path", json!("/api")));
-    let at = |path| Use { path, ..request() };
+    let at = |path| {
+        let mut r = request();
+        r.path = path;
+        r
+    };
     for inside in ["/api", "/api/", "/api/x", "/api/x/y"] {
         assert_eq!(covers(&parsed, &at(inside)), Ok(()), "{inside}");
     }
@@ -375,9 +387,9 @@ fn row_path_is_a_prefix_matched_by_whole_segments_on_both_readings() {
 
 #[test]
 fn row_echo_is_refuse_by_default_or_redact() {
-    assert_eq!(rule(&without(base(), "echo")).echo, Echo::Refuse);
+    assert_eq!(rule(&without(base(), "echo")).echo(), Echo::Refuse);
     assert_eq!(
-        rule(&with(base(), "echo", json!("redact"))).echo,
+        rule(&with(base(), "echo", json!("redact"))).echo(),
         Echo::Redact
     );
     assert!(refused(&with(base(), "echo", json!("allow"))).contains("echo"));
@@ -387,9 +399,10 @@ fn row_echo_is_refuse_by_default_or_redact() {
 fn row_validity_window_is_read_on_a_clock_the_test_moves() {
     let parsed = rule(&base());
     let clock = Moving::at("2026-11-13T23:59:59.999Z");
-    let at = |clock: &Moving| Use {
-        now: Some(clock.now()),
-        ..request()
+    let at = |clock: &Moving| {
+        let mut r = request();
+        r.now = Some(clock.now());
+        r
     };
     assert_eq!(covers(&parsed, &at(&clock)), Err(Uncovered::NotYetValid));
     clock.set("2026-11-14T00:00:00Z");
@@ -407,9 +420,10 @@ fn row_validity_window_is_read_on_a_clock_the_test_moves() {
         "valid_until is exclusive"
     );
     // No clock: a rule with a window covers nothing, and one without a window still does.
-    let clockless = Use {
-        now: None,
-        ..request()
+    let clockless = {
+        let mut r = request();
+        r.now = None;
+        r
     };
     assert_eq!(covers(&parsed, &clockless), Err(Uncovered::NoClock));
     let open = rule(&without(without(base(), "valid_from"), "valid_until"));
@@ -420,7 +434,7 @@ fn row_validity_window_is_read_on_a_clock_the_test_moves() {
         "valid_from",
         json!("2026-11-14T01:00:00+01:00"),
     ));
-    assert_eq!(offset.valid_from, Some(millis("2026-11-14T00:00:00Z")));
+    assert_eq!(offset.valid_from(), Some(millis("2026-11-14T00:00:00Z")));
     for (field, bad) in [
         ("valid_from", "2026-11-14"),
         ("valid_until", "tomorrow"),
@@ -435,7 +449,7 @@ fn row_validity_window_is_read_on_a_clock_the_test_moves() {
 #[test]
 fn row_owner_and_reason_are_informational_and_checked() {
     let parsed = rule(&base());
-    assert_eq!(parsed.owner.as_deref(), Some("urn:example:brian"));
+    assert_eq!(parsed.owner(), Some("urn:example:brian"));
     assert!(refused(&with(base(), "owner", json!("brian"))).contains("owner"));
     assert!(refused(&with(base(), "reason", json!("a\u{1b}[31mred"))).contains("reason"));
     assert!(refused(&with(base(), "reason", json!("x".repeat(1025)))).contains("reason"));
@@ -460,6 +474,10 @@ fn a_refusal_is_a_sentence_without_backticks() {
         refused(&with(base(), "host", json!("*.example.com"))),
         refused(&with(base(), "approver", json!(BOB))),
         refused(&with(base(), "path", json!("/a%2f"))),
+        refused(&with(base(), "path", json!("/a`b"))),
+        StoredRule::from_json(base().to_string().as_bytes())
+            .unwrap_err()
+            .to_string(),
     ] {
         assert!(!text.contains('`'), "{text}");
     }
@@ -584,6 +602,7 @@ struct Watched {
     gets: AtomicUsize,
     lists: AtomicUsize,
     before_put: Mutex<Option<Sneak>>,
+    fail_withdraw: std::sync::atomic::AtomicBool,
 }
 
 impl Watched {
@@ -593,6 +612,7 @@ impl Watched {
             gets: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
             before_put: Mutex::new(None),
+            fail_withdraw: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -631,6 +651,9 @@ impl RuleStore for Watched {
         self.inner.proposals()
     }
     fn withdraw(&self, digest: &ContentId) -> ikigai_core::Result<()> {
+        if self.fail_withdraw.load(Ordering::SeqCst) {
+            return Err(Error::Endpoint("the test store refuses to withdraw".into()));
+        }
         self.inner.withdraw(digest)
     }
 }
@@ -923,12 +946,14 @@ fn a_proposal_over_a_version_that_moved_is_a_conflict_when_approved() {
     let one_iri = format!("urn:http:egress:proposal:digest:{digest}");
     let one = body(&call(&kernel, Verb::Source, &one_iri, &[], &person(BOB)).unwrap());
     assert_eq!(one["widens"], json!(["it adds the method POST"]));
-    // Carol narrows the rule in the meantime: one person suffices, version 2.
+    // Carol narrows the rule in the meantime: one person suffices, version 2, and the
+    // rule keeps Bob's approval of its last widening.
     let narrower = with(base(), "methods", json!(["GET"]));
     let applied = write(&kernel, &narrower, Some(1), &person(CAROL)).unwrap();
     assert_eq!(outcome(&applied), "applied");
-    assert_eq!(body(&applied)["approval"], "not-widening");
-    assert_eq!(body(&applied)["approver"], Value::Null);
+    assert_eq!(body(&applied)["writer"], CAROL);
+    assert_eq!(body(&applied)["approval"], "second-person");
+    assert_eq!(body(&applied)["approver"], BOB);
     // Read now, the proposal says it is stale.
     let one = body(&call(&kernel, Verb::Source, &one_iri, &[], &person(BOB)).unwrap());
     assert_eq!(one["stale"], true);
@@ -965,10 +990,79 @@ fn the_single_operator_switch_applies_a_widening_write_at_once_and_says_so() {
         ),
         Err(Error::InvalidArgument { .. })
     ));
-    // A narrowing write is recorded as one.
+    // A narrowing write keeps saying that no second person approved the rule.
     let narrower = with(base(), "methods", json!(["GET"]));
     let stored = body(&write(&kernel, &narrower, Some(1), &person(ALICE)).unwrap());
-    assert_eq!(stored["approval"], "not-widening");
+    assert_eq!(stored["approval"], "single-operator");
+    assert_eq!(stored["approver"], Value::Null);
+}
+
+/// What a rule read, the full listing and the by-host listing say about approval.
+fn approvals(kernel: &Kernel) -> Vec<(Value, Value, Value)> {
+    let reader = person(CAROL);
+    let one = body(&read(kernel, &reader).unwrap());
+    let all = body(&call(kernel, Verb::Source, "urn:http:egress:rule", &[], &reader).unwrap());
+    let host = body(
+        &call(
+            kernel,
+            Verb::Source,
+            "urn:http:egress:rule:host:api.github.com",
+            &[],
+            &reader,
+        )
+        .unwrap(),
+    );
+    [one, all[0].clone(), host[0].clone()]
+        .into_iter()
+        .map(|r| {
+            (
+                r["writer"].clone(),
+                r["approval"].clone(),
+                r["approver"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn resending_the_same_text_keeps_a_single_operator_approval() {
+    let kernel = kernel_single();
+    write(&kernel, &base(), None, &person(ALICE)).unwrap();
+    let again = write(&kernel, &base(), Some(1), &person(ALICE)).unwrap();
+    assert_eq!(outcome(&again), "applied");
+    assert_eq!(body(&again)["version"], 2);
+    for seen in approvals(&kernel) {
+        assert_eq!(
+            seen,
+            (json!(ALICE), json!("single-operator"), Value::Null),
+            "the rule still says nobody else approved it"
+        );
+    }
+}
+
+#[test]
+fn a_reason_edit_and_a_narrowing_keep_the_second_persons_approval() {
+    let kernel = kernel(Arc::new(MemoryRuleStore::new()), Review::SecondPerson);
+    created(&kernel);
+    for seen in approvals(&kernel) {
+        assert_eq!(seen, (json!(ALICE), json!("second-person"), json!(BOB)));
+    }
+    // A third principal edits only the reason: it does not widen, so it applies at
+    // once, and the rule still says Bob approved it.
+    let edited = with(base(), "reason", json!("Carol says why, better."));
+    let applied = write(&kernel, &edited, Some(1), &person(CAROL)).unwrap();
+    assert_eq!(outcome(&applied), "applied");
+    for seen in approvals(&kernel) {
+        assert_eq!(seen, (json!(CAROL), json!("second-person"), json!(BOB)));
+    }
+    // Alice narrows it: still Bob's approval, now written by Alice.
+    let narrower = with(edited, "methods", json!(["GET"]));
+    let applied = write(&kernel, &narrower, Some(2), &person(ALICE)).unwrap();
+    assert_eq!(outcome(&applied), "applied");
+    assert_eq!(body(&applied)["version"], 3);
+    for seen in approvals(&kernel) {
+        assert_eq!(seen, (json!(ALICE), json!("second-person"), json!(BOB)));
+    }
 }
 
 #[test]
@@ -1098,7 +1192,7 @@ fn two_writers_between_read_and_put_end_with_one_winner_and_one_conflict() {
     let carol_rule = rule(&carol);
     *store.before_put.lock().unwrap() = Some(Box::new(move |inner: &MemoryRuleStore| {
         inner
-            .put(carol_rule, Some(1), CAROL, Approval::NotWidening)
+            .put(carol_rule, Some(1), CAROL, Approval::SingleOperator)
             .unwrap()
             .expect("Carol wins the race");
     }));
@@ -1293,6 +1387,68 @@ fn approval_cuts_the_cached_read() {
 }
 
 #[test]
+fn a_failed_withdraw_still_applies_the_rule_and_cuts_the_cached_reads() {
+    let store = Watched::new();
+    let kernel = kernel(store.clone(), Review::SecondPerson);
+    created(&kernel);
+    let reader = person(CAROL);
+    let listing =
+        || body(&call(&kernel, Verb::Source, "urn:http:egress:rule", &[], &reader).unwrap());
+    let wider = with(base(), "port", json!(8443));
+    let proposal = body(&write(&kernel, &wider, Some(1), &person(ALICE)).unwrap());
+    let digest = proposal["digest"].as_str().unwrap().to_string();
+    // Between the proposal and the approval, the rule and the listing are read, and
+    // read again from the cache: the store is not asked twice.
+    assert_eq!(body(&read(&kernel, &reader).unwrap())["port"], 443);
+    assert_eq!(listing()[0]["port"], 443);
+    let (gets, lists) = (
+        store.gets.load(Ordering::SeqCst),
+        store.lists.load(Ordering::SeqCst),
+    );
+    assert_eq!(body(&read(&kernel, &reader).unwrap())["port"], 443);
+    assert_eq!(listing()[0]["port"], 443);
+    assert_eq!(
+        store.gets.load(Ordering::SeqCst),
+        gets,
+        "the rule read is cached"
+    );
+    assert_eq!(
+        store.lists.load(Ordering::SeqCst),
+        lists,
+        "the listing is cached"
+    );
+
+    // The store cannot drop the proposal. The approval still answers the applied rule.
+    store.fail_withdraw.store(true, Ordering::SeqCst);
+    let applied = approve(&kernel, &digest, &person(BOB)).unwrap();
+    assert_eq!(outcome(&applied), "applied");
+    assert_eq!(body(&applied)["version"], 2);
+    // Both cached reads were cut: they answer the new rule.
+    let stored = body(&read(&kernel, &reader).unwrap());
+    assert_eq!(
+        (stored["port"].clone(), stored["version"].clone()),
+        (json!(8443), json!(2))
+    );
+    assert_eq!(listing()[0]["port"], 8443);
+    // The proposal is left over, stale, and approving it again is a Conflict.
+    let left = body(
+        &call(
+            &kernel,
+            Verb::Source,
+            "urn:http:egress:proposal",
+            &[],
+            &reader,
+        )
+        .unwrap(),
+    );
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    assert_eq!(left[0]["stale"], true);
+    let err = approve(&kernel, &digest, &reader).unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(body(&read(&kernel, &reader).unwrap())["version"], 2);
+}
+
+#[test]
 fn a_stored_rule_read_parses_back_as_a_rule_once_its_record_fields_are_dropped() {
     let kernel = kernel(Arc::new(MemoryRuleStore::new()), Review::SecondPerson);
     let mut stored = created(&kernel);
@@ -1300,6 +1456,127 @@ fn a_stored_rule_read_parses_back_as_a_rule_once_its_record_fields_are_dropped()
         stored.as_object_mut().unwrap().remove(field);
     }
     assert_eq!(rule(&stored), rule(&base()));
+}
+
+#[test]
+fn a_stored_rule_goes_to_text_and_back_with_its_record_fields_and_is_checked_again() {
+    let kernel = kernel(Arc::new(MemoryRuleStore::new()), Review::SecondPerson);
+    let answered = created(&kernel);
+    let stored = StoredRule::from_json(answered.to_string().as_bytes()).unwrap();
+    assert_eq!(stored.rule, rule(&base()));
+    assert_eq!(stored.version, 1);
+    assert_eq!(stored.writer, ALICE);
+    assert_eq!(stored.approval.approver(), Some(BOB));
+    assert_eq!(
+        StoredRule::from_json(stored.to_json().as_bytes()).unwrap(),
+        stored
+    );
+    let single = StoredRule::new(rule(&base()), 4, CAROL, Approval::SingleOperator);
+    let text = single.to_json();
+    assert_eq!(StoredRule::from_json(text.as_bytes()).unwrap(), single);
+
+    // Changed at rest: the rule and the record fields are checked again.
+    let mut changed: Value = serde_json::from_str(&text).unwrap();
+    let refused_at_rest = |value: &Value| {
+        StoredRule::from_json(value.to_string().as_bytes())
+            .expect_err("refused")
+            .to_string()
+    };
+    for (field, value, says) in [
+        ("host", json!("*.github.com"), "glob"),
+        ("path", json!(""), "path must"),
+        ("version", json!(0), "version"),
+        ("writer", json!("alice"), "writer must be a principal"),
+        ("approval", json!("not-widening"), "approval must be"),
+        ("approver", json!(BOB), "has no approver"),
+    ] {
+        let original = changed[field].clone();
+        changed[field] = value;
+        let text = refused_at_rest(&changed);
+        assert!(text.contains(says), "{field}: {text}");
+        changed[field] = original;
+    }
+    changed["approval"] = json!("second-person");
+    assert!(refused_at_rest(&changed).contains("approver must be a principal"));
+}
+
+#[test]
+fn a_rule_path_holding_a_character_a_url_always_escapes_is_refused() {
+    // A request path reaches the matcher as the URL carries it, escaped; a rule path
+    // holding the unescaped character could never match it.
+    for (path, escaped) in [("/é", "/%C3%A9"), ("/{x}", "/%7Bx%7D"), ("/a\"b", "/a%22b")] {
+        let url = url::Url::parse(&format!("https://api.example.com{path}")).unwrap();
+        assert_eq!(url.path(), escaped, "the URL parser escapes {path}");
+        let text = refused(&with(base(), "path", json!(path)));
+        assert!(text.contains("a URL always escapes"), "{path}: {text}");
+    }
+    for path in ["/a<b", "/a>b", "/a`b", "/caf\u{e9}/x", "/\u{1F600}"] {
+        let text = refused(&with(base(), "path", json!(path)));
+        assert!(
+            text.contains("would never match a request"),
+            "{path}: {text}"
+        );
+    }
+    // What a URL carries unescaped is still a path: sub-delimiters, colon and at sign.
+    for path in ["/a:b@c", "/a!$&'()*+,;=", "/~user/a-b_c.d"] {
+        assert_eq!(rule(&with(base(), "path", json!(path))).path(), path);
+    }
+}
+
+/// The text a nested rule is refused at: `[` and `]` nested as deep as fits in the
+/// 16 KiB limit, inside the object and as the whole text.
+fn nested_texts() -> Vec<Vec<u8>> {
+    let depth = 16 * 1024 / 2 - 64;
+    let nest = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let inside = format!("{{\"id\":\"x\",\"reason\":{nest}}}");
+    assert!(inside.len() <= 16 * 1024 && nest.len() <= 16 * 1024);
+    vec![nest.into_bytes(), inside.into_bytes()]
+}
+
+const NESTED_CHILD: &str = "IKIGAI_HTTP_EGRESS_NESTED_CHILD";
+
+#[test]
+fn rule_text_nested_to_the_size_limit_is_refused_on_a_small_stack() {
+    if std::env::var_os(NESTED_CHILD).is_some() {
+        // The child: parse on a 512 KiB stack, a quarter of a default thread's 2 MiB.
+        // An unoptimized build needs about 256 KiB for serde_json's 128 levels; the
+        // 8,000 levels of this text, unlimited, would need many times this.
+        let worker = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                for text in nested_texts() {
+                    let rule = Rule::from_json(&text).expect_err("refused");
+                    assert_eq!(rule.to_string(), "the rule text is not JSON");
+                    let stored = StoredRule::from_json(&text).expect_err("refused");
+                    assert_eq!(stored.to_string(), "the rule text is not JSON");
+                }
+            })
+            .unwrap();
+        worker
+            .join()
+            .expect("the parse finished on the small stack");
+        println!("nested rule text refused on a small stack");
+        return;
+    }
+    // A stack overflow aborts the whole process and cannot be caught, so the parse runs
+    // in a child process: this same test binary, running only this test.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rule_text_nested_to_the_size_limit_is_refused_on_a_small_stack",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(NESTED_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("nested rule text refused on a small stack"),
+        "the child failed: {:?}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

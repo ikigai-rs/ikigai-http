@@ -306,8 +306,27 @@ let rules = rule_space(Arc::new(MemoryRuleStore::new()), Review::SecondPerson);
   principal can neither propose nor approve.
 - **One operator.** `Review::SingleOperator`, off by default, applies a widening write at once,
   and the stored rule says `approval: single-operator` with no approver.
+- **Approval is for the last widening.** A write that does not widen applies at once and keeps
+  the stored rule's `approval` and `approver`: every later write only kept or narrowed what
+  that approval let through. `writer` is always the principal of the write that made the
+  version.
+- **What "a second person" proves.** The check proves a second *principal*. A person who holds
+  two principals, or who runs an agent with a principal of its own, can approve their own
+  proposal. Give each person one principal, and grant `urn:cap:egress:rule:approve` with that
+  in mind. Principals are compared as exact text, so mint one spelling per principal.
+- **Pending proposals.** Nothing limits how many are pending, and nothing removes one except
+  applying it.
+- **The store.** `RuleStore::put` must be atomic across every process sharing the store, and
+  `remove` must keep the id's highest version so versions never repeat. A store keeps a rule as
+  `StoredRule::to_json` and reads it back through `StoredRule::from_json`, which checks it
+  again. `writer`, `approval` and `approver` are only as true as the store.
+- **Scheme.** `covers` does not judge the scheme: the caller refuses anything but `https`
+  before asking. A `Rule` only comes from `Rule::from_json`, so every rule has passed its
+  checks.
 - **Matching.** Hosts and paths are matched by the `urn:cap:net` ACL's own code: hosts in
-  canonical form, paths by whole segments on both readings. A rule host is never a glob.
+  canonical form, paths by whole segments on both readings. A rule host is never a glob. A rule
+  path holding a character a URL always escapes (non-ASCII, `"`, `<`, `>`, a backtick, `{`,
+  `}`) is refused, since it could never match a request.
 - **Caching.** Rule reads and listings are cached and recomputed after any write that touches
   them. Proposals are never cached.
 

@@ -33,8 +33,8 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   naming the rule's id and both versions ("the egress rule github-api-read is at version 2,
   not version 1; read it again and write over version 2"); a `Denied` naming what was needed
   (a scope, a principal, or a second person); `NotFound` naming the rule or proposal. A rule
-  read answers JSON with an `approval` word (`second-person`, `single-operator`,
-  `not-widening`); a proposal answers JSON whose `widens` list is sentences ("it adds the
+  read answers JSON with an `approval` word (`second-person` or `single-operator`, for the
+  rule's last widening); a proposal answers JSON whose `widens` list is sentences ("it adds the
   method POST"). `Uncovered` and `Widening` display one sentence each. A rule names a secret
   and never holds one, so none of this can echo a credential.
 - **Documentation**: `README.md`, this file, contributor guidance and Rust API documentation,
@@ -88,7 +88,7 @@ Pass; the source-review rows below record a fresh inspection.
 | Module-authored text conveys meaning without color or terminal controls | Pass | Manual source review of error construction and endpoint descriptions in `src/lib.rs`, `src/status.rs`, `src/auth.rs`, `src/base64.rs` and `src/range.rs` on 2026-11-12. Fixed text uses words and adds no color or terminal controls. This does not cover interpolated host errors, URLs, headers, origin bodies or host rendering. |
 | Status errors identify which request failed and explain why | Fail | Manual review of `HttpEndpoint::invoke` on 2026-11-12: it passes only `HTTP <status>` as detail to `status::response_error` and discards the origin error body. `get_maps_status_onto_the_typed_error_taxonomy` pins examples such as `refused: HTTP 403`; no request URL or origin explanation is included. |
 | Range errors explain the problem in a sentence | Fail | Manual review of `ParseError::fmt` on 2026-11-12: only a bare code such as `invalid` or `weak-validator` is displayed, as pinned by `tests/range_vectors.rs`. |
-| Egress rule messages are sentences without backticks that name what was refused | Pass | 2026-12-27, `cargo test` (Cargo 1.100.1, rustc 1.100.1): `tests/egress_rules.rs`'s `a_refusal_is_a_sentence_without_backticks` (rule text refusals and `Uncovered`) and `endpoint_refusals_are_sentences_without_backticks_that_name_what_was_refused` (create over an existing id, a stale version, self-approval, a refused `approver`, a missing rule: each names the id, the versions or the principal). Manual review of `src/egress.rs`: no backtick outside doc comments. Covers this module's text, not core's wrapping (next row). |
+| Egress rule messages are sentences without backticks that name what was refused | Pass | 2026-12-27, `cargo test` (Cargo 1.100.1, rustc 1.100.1): `tests/egress_rules.rs`'s `a_refusal_is_a_sentence_without_backticks` (rule text refusals, including a path a URL would escape and a stored rule's record fields, and `Uncovered`) and `endpoint_refusals_are_sentences_without_backticks_that_name_what_was_refused` (create over an existing id, a stale version, self-approval, a refused `approver`, a missing rule: each names the id, the versions or the principal). Manual review of `src/egress.rs`: no backtick outside doc comments. Covers this module's text, not core's wrapping (next row). |
 | Core's wrapping of egress refusals | Fail | 2026-12-27, observed in `endpoint_refusals_are_sentences_without_backticks_that_name_what_was_refused`: ikigai-core 0.5.19's `Display` for `InvalidArgument` prints the argument name in backticks (``invalid argument `content`: …``), and the kernel's own denial of a missing declared scope does too. The test checks the detail this crate writes; the wrapper is core's to change. |
 | Plain-language punctuation and redirect readability | Fail | Manual review on 2026-11-12: denial and authentication strings contain backticks; the body-sending redirect refusal in `HttpEndpoint::invoke` is one long line with a parenthetical. No spoken-output evaluation was performed. |
 | Documentation and catalog presentation | Blocked | No rendered GitHub, rustdoc or host catalog evaluation was performed. Source inspection of endpoint descriptions does not establish accessible headings, navigation or reading order in those interfaces. |
@@ -134,3 +134,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record current tests and source review as Pass / Fail / Blocked; make unrun host and assistive technology checks explicit. |
 | 2026-12-27 | Add the egress rule endpoints' refusals and answers (ledger #5305), with a Pass row for their wording and a Fail row for core's backtick wrapping. |
+| 2026-12-27 | PR 63 rework: the `approval` word now names the last widening (`not-widening` is gone), and the new refusals (a rule path a URL would escape, a stored rule changed at rest) join the no-backtick test. |

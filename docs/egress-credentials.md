@@ -3,7 +3,10 @@
 Status: step 1 of 2 is built (ledger #5305): the egress rules, in `src/egress.rs`. That is the
 rule atom and its listings, `RuleStore` with an in-memory store, `egress::covers` (the answer
 to "does this rule cover this request"), `egress::widening`, and widening writes approved by a
-second person's own request. Step 2, the door that reads a secret and sends it, is ledger #3745
+second person's own request. The PR 63 rework (2026-12-27) keeps the approval across writes
+that do not widen, cuts cached reads before an approval withdraws its proposal, closes the
+public types (`#[non_exhaustive]`, a `Rule` only from `Rule::from_json`), and states what
+the second-person check proves and what a `RuleStore` must guarantee. Step 2, the door that reads a secret and sends it, is ledger #3745
 and is not built: nothing in this crate reads a secret or sends one. The design was a spike
 (ledger #3751). Brian accepted its thirteen decisions on 2026-12-27, with one change, to
 decision 12 (see "Decisions, as accepted"). `tests/egress_facts.rs` still pins two current
@@ -55,9 +58,9 @@ were each checked again and hold.
 | A sub-request through `Invocation::issue` runs under the caller's capability, unchanged, and `issue_under` is still private. **Corrected 2026-12-27:** the design said nothing lets an endpoint issue under a stronger authority. Core now has one: `Invocation::issue_granted` issues under the authority a host bound to the endpoint's binding with `Kernel::with_grants` (ledger #3769), replacing the caller's. It is in every release from 0.5.7, this crate's floor. | ikigai-core 0.5.19 `Invocation::issue`, `Invocation::issue_granted`, `Invocation::grant` | The door still cannot fetch the value by issuing `urn:secret:<name>` under the caller: that would need the caller to hold `read`. A grant bound to the door could read it instead; decision 1 chose a host-injected `SecretSource`, and still does (see decision 1). |
 | `Capability::attenuate` only narrows. `allows` is exact and never grants an exclusion. `satisfies` treats a trailing `*` as "holds some scope under this prefix". A scope whose rule part starts with `-` is an exclusion (`is_deny_scope`). | ikigai-core 0.5.19 `Capability::attenuate`, `Capability::allows`, `Capability::satisfies`, `is_deny_scope` | The use scope is declared as a wildcard and checked exactly in the door, the same pattern ikigai-secret uses. |
 | A capability carries at most one principal, through `urn:cap:principal:<iri>`. Root carries none, and a capability holding two carries none. Only the trusted mint (`Capability::with_principal`, `Capability::scoped`) adds one; attenuation never does. | ikigai-core 0.5.19 `Capability::principal`, `Capability::with_principal`, `principal_scope` | The log line's `principal=` comes from here, and so does a rule's `writer` and `approver` (step 1). |
-| The kernel's cache is keyed by request identity, capability fingerprint and scope fingerprint. A hit is served before the endpoint runs. | ikigai-core 0.3.5 `src/kernel.rs:727-733`, `src/kernel.rs:4288`; not re-read at 0.5.19, since step 1 does not rely on it beyond "a cut thread is recomputed", which `tests/egress_rules.rs` tests | A cached use would be a use with no log line. That is one reason substituted answers are never cacheable. |
+| The kernel's cache is keyed by request identity, capability fingerprint and scope fingerprint. A hit is served before the endpoint runs, and `urn:kernel:cut` on a thread drops every answer that depends on it. | ikigai-core 0.5.19 `Kernel::issue` (the cache is consulted before dispatch) and `Kernel::cut`; step 1 relies only on "a cut thread is recomputed", which `tests/egress_rules.rs` tests (`a_rule_read_is_served_from_the_cache_until_a_write_recomputes_it`) | A cached use would be a use with no log line. That is one reason substituted answers are never cacheable. |
 | An answer's expiry defaults to `Always`, which means never stored. A sub-request that answers `Always`, or `Denied`, makes its caller's answer `Always` too. A grant change has no golden thread. | ikigai-core 0.5.19 `Representation::new`, `Dependencies::meet` and the `Denied` rule beside it (`src/endpoint.rs`) | This is how the door's uncacheability is enforced and how it carries into compositions. |
-| The kernel enforces a declared `requires` before dispatch. Writes already declare `urn:cap:kernel:cut` this way. | `src/lib.rs:1119-1121`; test `writes_without_cut_authority_are_denied_before_transport` (`src/lib.rs:2003`); ikigai-log 0.11.0 `src/endpoints.rs:27-31` | The door declares its scopes the same way, so a caller without them never reaches it. |
+| The kernel enforces a declared `requires` before dispatch. Writes already declare `urn:cap:kernel:cut` this way. | `HttpEndpoint::describe` (`src/lib.rs`); test `writes_without_cut_authority_are_denied_before_transport` (`src/lib.rs`); ikigai-log 0.16.0 `src/endpoints.rs` (module docs) | The door declares its scopes the same way, so a caller without them never reaches it. |
 | ikigai-log appends through `LogHandle::write`, which answers `Ok(None)` when no segment is open. Its door line (`log:Access`) keeps credentials out by construction, and a module adds entry classes with `rdfs:subClassOf`. `urn:log:write` needs `urn:cap:log:write` and refuses a caller-supplied `principal`. | ikigai-log 0.16.0 `LogHandle::write`, `src/access.rs` (module docs), `src/lib.rs` (module docs), `CAP_WRITE`, the refused-columns list beside `WRITE_IRI` | The use line is a new class, written by a host-injected seam rather than by a sub-request under the caller. |
 
 ## The shape of the solution
@@ -110,18 +113,18 @@ A rule says: this secret may be placed here, for requests to this endpoint. Its 
 
 | Field | Meaning |
 |---|---|
-| `id` | The `{id}` key. `[a-z0-9][a-z0-9-]*`, and never starting with `-`, so a scope naming it can never be read as an exclusion (ikigai-core 0.3.5 `src/capability.rs:179-195`). |
+| `id` | The `{id}` key. `[a-z0-9][a-z0-9-]*`, and never starting with `-`, so a scope naming it can never be read as an exclusion (ikigai-core 0.5.19 `is_deny_scope`). Checked by `egress::is_rule_id`. |
 | `version` | A counter that goes up by one on every write. A replace must name the version it replaces. |
-| `secret` | `urn:secret:<name>`. The name follows ikigai-secret's rule that it must not start with `-` (ikigai-secret 0.4.0 `src/lib.rs:440-462`). |
+| `secret` | `urn:secret:<name>`. The name follows ikigai-secret's rule that it must not start with `-` (ikigai-secret 0.6.0 `refuse_deny_shaped`). Checked by `egress::is_secret_name`. |
 | `placement` | Exactly one of: `{"authorization": "bearer"}`; `{"authorization": "basic", "user": "<literal>"}` (the secret is the password); `{"authorization": "basic", "user_is_secret": true}` (the secret is the user id and the password is empty, as some APIs use an API key); `{"header": "<Name>"}`; `{"query": "<param>"}`. |
-| `host` | An exact host, normalized as the net ACL normalizes (`src/lib.rs:588-605`). Globs are not allowed. |
+| `host` | An exact host, normalized as the net ACL normalizes (`normalize_host`, through `canonical_host`, in `src/lib.rs`). Globs are not allowed. |
 | `port` | Default 443. |
-| `methods` | A non-empty set of the `Method` tokens (`src/lib.rs:346-357`). |
-| `path` | A path prefix, matched by whole segments as the net ACL matches (`/api` does not match `/apixyz`). |
+| `methods` | A non-empty set of the `Method` tokens (`Method::ALL`, `Method::as_str`). |
+| `path` | A path prefix, matched by whole segments as the net ACL matches (`/api` does not match `/apixyz`), through `net_rule_covers` in `src/lib.rs`. It holds no percent escape, backslash, query, fragment or dot segment, and no character a URL always escapes (non-ASCII, `"`, `<`, `>`, a backtick, `{`, `}`): the request path reaches the matcher escaped, so such a rule could never match. |
 | `echo` | `refuse` (the default) or `redact`. See "Echoes". |
 | `valid_from`, `valid_until` | The validity window, read on the kernel clock. |
 | `owner`, `reason` | A principal IRI and a sentence, as the organizational-grants model's assignments carry them. `owner` is informational: it approves nothing. |
-| `writer`, `approver`, `approval` | Recorded by the store, never written by a caller: the principal whose request wrote or proposed this version, the principal whose request approved it (or `null`), and how it was approved: `second-person`, `single-operator` or `not-widening`. A caller's rule text that carries any of them, or `version`, is refused with `InvalidArgument`. |
+| `writer`, `approver`, `approval` | Recorded by the store, never written by a caller. `writer` is the principal whose request wrote this version (for an approved proposal, its proposer). `approval` and `approver` say how the rule's LAST WIDENING was approved: `second-person` with the approving principal, or `single-operator` with `null`. A write that does not widen keeps them as they were, since it only kept or narrowed what that approval let through. A caller's rule text that carries any of them, or `version`, is refused with `InvalidArgument`. They are only as true as the store that keeps them. |
 
 The scheme is not a field: it is always `https`. Example:
 
@@ -165,8 +168,9 @@ edit is a proposal with a diff, and widening needs a second person). As built in
   rule, a new host, port or method, a path the old prefix did not cover, an earlier start
   or a later end (or dropping either), a different secret or placement, or `echo` moving
   from `refuse` to `redact`. That is one function, `egress::widening`, and the path is
-  judged by the net ACL's matcher. A write that does not widen takes effect at once, with
-  `approval: not-widening`.
+  judged by the net ACL's matcher. A write that does not widen takes effect at once and
+  keeps the stored rule's `approval` and `approver`: resending the same text, or editing
+  `reason`, never erases who approved the rule.
 - **A second person is proven, never typed in.** The spike let the writer put a name in
   `approver`, and a writer could type anyone's. Instead, a widening write changes nothing:
   it is kept as a proposal and answered with its digest (`egress-outcome=proposed` on the
@@ -179,9 +183,28 @@ edit is a proposal with a diff, and widening needs a second person). As built in
   request carries. A changed proposal has another digest, so it needs a new approval, and a
   proposal whose base version has moved is a `Conflict` when approved. A capability with no
   principal (root, one carrying none, one carrying two) can neither propose nor approve.
+- **What the check proves.** It proves a second PRINCIPAL, not a second person. A person
+  who holds two principals, or who runs an agent with a principal of its own, can propose
+  with one and approve with the other. The host must give each person one principal and
+  grant `urn:cap:egress:rule:approve` with that in mind. Principals are compared as exact
+  text, so the host must mint one spelling per principal.
+- **Pending proposals.** Nothing limits how many proposals are pending, and nothing removes
+  one except applying it. A limit and a way to withdraw a proposal would add to the agreed
+  design, so they wait for Brian.
+- **The store's contract** (`RuleStore`). `put` is a compare-and-set, atomic across every
+  process that shares the store. `remove` keeps the id's highest version, so versions never
+  repeat. An approval writes the rule with `put`, cuts the cached reads, and only then
+  withdraws the proposal; if the withdraw fails, or the process stops between `put` and
+  `withdraw`, the rule is applied and the proposal is left over. That is harmless: its base
+  version is no longer the stored one, so approving it again is a `Conflict`. (A leftover
+  proposal to create a rule becomes approvable again only if the rule is deleted, and then
+  it still needs another principal's approval.) A store keeps a rule as
+  `StoredRule::to_json` and reads it back with `StoredRule::from_json`, which checks the rule
+  and its record fields again.
 - **One operator.** A host with one operator mounts the space with
   `Review::SingleOperator`. A widening write then takes effect at once, and the stored rule
   says `approval: single-operator` with `approver: null`: no second person approved it.
+  Later writes that do not widen keep saying so.
   The switch is off by default (`Review::SecondPerson`).
 - `delete` is idempotent and is never a widening.
 

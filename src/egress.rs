@@ -45,6 +45,24 @@
 //! widening write takes effect at once, and the stored rule's `approval` says
 //! `single-operator`, with no `approver`.
 //!
+//! A write that does not widen takes effect at once and keeps the stored rule's
+//! `approval` and `approver`: they say how the rule's LAST WIDENING was approved, and
+//! every later write only kept or narrowed what that approval let through. `writer` is
+//! always the principal of the write that made this version.
+//!
+//! ### What "a second person" proves
+//!
+//! The check proves a second PRINCIPAL, not a second human. A person who holds two
+//! principals, or who runs an agent that has a principal of its own, can propose with
+//! one and approve with the other. The host must give each person one principal, and
+//! grant `urn:cap:egress:rule:approve` with that in mind (never to an agent acting for a
+//! person who can also write rules). Principals are compared as exact text, so the host
+//! must mint one spelling per principal: `urn:example:alice` and `urn:example:Alice` are
+//! two principals here.
+//!
+//! Nothing limits how many proposals are pending, and nothing removes one except
+//! applying it: a proposal stays until it is approved, however stale.
+//!
 //! ```
 //! use ikigai_http::egress::{covers, Position, Rule, Uncovered, Use};
 //! use ikigai_http::Method;
@@ -57,19 +75,22 @@
 //!     "methods": ["GET", "HEAD"],
 //!     "path": "/repos/ikigai-rs"
 //! }"#).unwrap();
-//! let read = Use {
-//!     secret: "github-token",
-//!     position: Position::Authorization,
-//!     method: Method::Get,
-//!     host: "API.GitHub.com",
-//!     port: 443,
-//!     path: "/repos/ikigai-rs/ikigai-http/issues",
-//!     now: None,
-//! };
+//! // The URL's scheme is not part of a `Use`: refuse anything but https before asking.
+//! let read = Use::new(
+//!     "github-token",
+//!     Position::Authorization,
+//!     Method::Get,
+//!     "API.GitHub.com",
+//!     443,
+//!     "/repos/ikigai-rs/ikigai-http/issues",
+//!     None,
+//! );
 //! assert_eq!(covers(&rule, &read), Ok(()));
-//! let write = Use { method: Method::Post, ..read };
+//! let mut write = read;
+//! write.method = Method::Post;
 //! assert_eq!(covers(&rule, &write), Err(Uncovered::Method));
-//! let elsewhere = Use { path: "/repos/ikigai-rsx", ..read };
+//! let mut elsewhere = read;
+//! elsewhere.path = "/repos/ikigai-rsx";
 //! assert_eq!(covers(&rule, &elsewhere), Err(Uncovered::Path));
 //! ```
 
@@ -180,6 +201,7 @@ impl Placement {
 /// The position a request puts a secret reference in: what the door found, before it
 /// knows which rule applies. A bearer and a basic placement both fill `Authorization`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Position<'a> {
     /// The `authorization=` argument.
     Authorization,
@@ -191,6 +213,7 @@ pub enum Position<'a> {
 
 /// What happens when an answer echoes the secret (the door's concern, step 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Echo {
     /// Withhold the answer. The default.
     Refuse,
@@ -200,34 +223,88 @@ pub enum Echo {
 
 /// One egress rule, as a caller writes it. The fields the store records (`version`,
 /// `writer`, `approver`, `approval`) are on [`StoredRule`], never here.
+///
+/// A `Rule` only comes from [`Rule::from_json`] (or [`StoredRule::from_json`]), so
+/// every rule has passed its checks: its fields are private and read by method. A rule
+/// cannot be built by hand, with a host glob or an empty path that would slip past
+/// them:
+///
+/// ```compile_fail,E0451
+/// use ikigai_http::egress::Rule;
+/// let rule = Rule { id: "x".into(), ..todo!() };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Rule {
+    id: String,
+    secret: String,
+    placement: Placement,
+    host: String,
+    port: u16,
+    methods: BTreeSet<&'static str>,
+    path: String,
+    echo: Echo,
+    valid_from: Option<Time>,
+    valid_until: Option<Time>,
+    owner: Option<String>,
+    reason: Option<String>,
+}
+
+impl Rule {
     /// `[a-z0-9][a-z0-9-]*`, at most 64 bytes: the `{id}` key.
-    pub id: String,
-    /// The secret's name, without `urn:secret:`.
-    pub secret: String,
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// The secret's name, without `urn:secret:` (see [`Rule::secret_iri`]).
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
     /// Where the secret goes.
-    pub placement: Placement,
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
     /// An exact host, in the net ACL's canonical form (lowercase, A-labels, no
     /// trailing dot, a canonical IP literal).
-    pub host: String,
-    /// The port. 443 when the text names none. The scheme is always `https`.
-    pub port: u16,
-    /// The methods the secret may be sent with, never empty.
-    pub methods: BTreeSet<&'static str>,
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+    /// The port. 443 when the text names none. The scheme is not a field: the rule is
+    /// for `https`, and [`covers`] does not judge it.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    /// The methods the secret may be sent with, never empty, in [`Method::ALL`] order.
+    pub fn methods(&self) -> Vec<Method> {
+        Method::ALL
+            .into_iter()
+            .filter(|m| self.methods.contains(m.as_str()))
+            .collect()
+    }
     /// A path prefix, matched by whole segments as the net ACL matches.
-    pub path: String,
+    pub fn path(&self) -> &str {
+        &self.path
+    }
     /// What the door does with an echo.
-    pub echo: Echo,
+    pub fn echo(&self) -> Echo {
+        self.echo
+    }
     /// The rule applies from this time on, on the kernel clock. `None`: no lower bound.
-    pub valid_from: Option<Time>,
+    pub fn valid_from(&self) -> Option<Time> {
+        self.valid_from
+    }
     /// The rule applies before this time. `None`: no upper bound.
-    pub valid_until: Option<Time>,
+    pub fn valid_until(&self) -> Option<Time> {
+        self.valid_until
+    }
     /// The principal who owns the rule, when the text names one. Informational: it
     /// approves nothing.
-    pub owner: Option<String>,
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
     /// Why the rule exists, one sentence.
-    pub reason: Option<String>,
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
 }
 
 /// Why a rule's text was refused: one sentence naming the field.
@@ -448,7 +525,40 @@ fn parse_path(value: &str) -> std::result::Result<String, RuleError> {
              fragment, space or dot segment",
         ));
     }
+    // A request path reaches the matcher as the URL carries it, and the URL parser
+    // always escapes these (WHATWG's path percent-encode set, and every non-ASCII
+    // character). A rule path holding one would never match a request, and a percent
+    // escape cannot be written instead, so the rule is refused rather than kept dead.
+    if value
+        .chars()
+        .any(|c| !c.is_ascii() || matches!(c, '"' | '<' | '>' | '`' | '{' | '}'))
+    {
+        return Err(RuleError::new(
+            FIELD,
+            "path holds a character a URL always escapes (a non-ASCII character, a quotation \
+             mark, an angle bracket, a brace or a grave accent), so the rule would never \
+             match a request",
+        ));
+    }
     Ok(value.to_string())
+}
+
+/// The text as one JSON object, refused when it is longer than `limit` bytes. The
+/// limit bounds the work, and serde_json's own nesting limit (128) bounds the stack:
+/// `tests/egress_rules.rs` parses text nested to the limit on a small stack.
+fn json_object(text: &[u8], limit: usize) -> std::result::Result<Map<String, Value>, RuleError> {
+    if text.len() > limit {
+        return Err(RuleError::new(
+            "rule",
+            format!("the rule text is longer than {limit} bytes"),
+        ));
+    }
+    let value: Value = serde_json::from_slice(text)
+        .map_err(|_| RuleError::new("rule", "the rule text is not JSON"))?;
+    let Value::Object(object) = value else {
+        return Err(RuleError::new("rule", "the rule text is not a JSON object"));
+    };
+    Ok(object)
 }
 
 impl Rule {
@@ -457,18 +567,7 @@ impl Rule {
     /// `approval`), `budget` (reserved for a later version), a host glob or a host that
     /// does not parse, an empty method set, a window that ends before it starts.
     pub fn from_json(text: &[u8]) -> std::result::Result<Rule, RuleError> {
-        if text.len() > MAX_RULE_BYTES {
-            return Err(RuleError::new(
-                "rule",
-                format!("the rule text is longer than {MAX_RULE_BYTES} bytes"),
-            ));
-        }
-        let value: Value = serde_json::from_slice(text)
-            .map_err(|_| RuleError::new("rule", "the rule text is not JSON"))?;
-        let Value::Object(object) = value else {
-            return Err(RuleError::new("rule", "the rule text is not a JSON object"));
-        };
-        Rule::from_object(&object)
+        Rule::from_object(&json_object(text, MAX_RULE_BYTES)?)
     }
 
     fn from_object(object: &Map<String, Value>) -> std::result::Result<Rule, RuleError> {
@@ -729,8 +828,13 @@ impl Rule {
 // Coverage
 // ---------------------------------------------------------------------------------
 
-/// One request the door is asked to place a secret in, as [`covers`] judges it.
+/// One request the door is asked to place a secret in, as [`covers`] judges it. Build
+/// one with [`Use::new`]; its fields are public to read and to change.
+///
+/// There is no scheme here: [`covers`] does not judge it. The caller must refuse any
+/// request whose scheme is not `https` before it asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Use<'a> {
     /// The secret's name, without `urn:secret:`.
     pub secret: &'a str,
@@ -747,6 +851,32 @@ pub struct Use<'a> {
     /// Now, on the kernel clock. `None` when the kernel has no clock: then a rule with
     /// a validity window covers nothing.
     pub now: Option<Time>,
+}
+
+impl<'a> Use<'a> {
+    /// A use of the secret `secret` (its name, without `urn:secret:`), put in
+    /// `position`, by a `method` request to `host`, `port` and `path`, at `now` on the
+    /// kernel clock (`None` when there is no clock). The scheme is not an argument:
+    /// the caller refuses anything but `https` itself.
+    pub fn new(
+        secret: &'a str,
+        position: Position<'a>,
+        method: Method,
+        host: &'a str,
+        port: u16,
+        path: &'a str,
+        now: Option<Time>,
+    ) -> Self {
+        Use {
+            secret,
+            position,
+            method,
+            host,
+            port,
+            path,
+            now,
+        }
+    }
 }
 
 /// Why a rule does not cover a request. `Display` is one sentence.
@@ -797,6 +927,11 @@ impl fmt::Display for Uncovered {
 /// behind [`net_allows_port`](crate::net_allows_port)), with the rule read as the net
 /// rule `host:port/path`: hosts compared in canonical form, paths by whole segments and
 /// on both of the ACL's readings. The window is `valid_from <= now < valid_until`.
+///
+/// The scheme is not judged, as the net ACL does not judge it: a rule is for `https`
+/// only, and the caller must refuse any request whose scheme is not `https` before it
+/// asks. A `Use` carries no scheme, so a request to `http://api.github.com/` is covered
+/// exactly as one to `https://api.github.com/` is.
 pub fn covers(rule: &Rule, request: &Use<'_>) -> std::result::Result<(), Uncovered> {
     if rule.secret != request.secret {
         return Err(Uncovered::Secret);
@@ -937,12 +1072,12 @@ pub fn widening(old: Option<&Rule>, new: &Rule) -> Vec<Widening> {
 // The store
 // ---------------------------------------------------------------------------------
 
-/// How a stored rule's last write was approved.
+/// How a stored rule's last WIDENING write was approved. Every later write to the rule
+/// only kept or narrowed what that approval let through, so it carries the approval
+/// forward unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Approval {
-    /// The write did not widen, so one person sufficed.
-    NotWidening,
     /// A widening write another principal approved by the proposal's digest.
     SecondPerson {
         /// The approving request's principal.
@@ -956,27 +1091,112 @@ pub enum Approval {
 impl Approval {
     fn token(&self) -> &'static str {
         match self {
-            Approval::NotWidening => "not-widening",
             Approval::SecondPerson { .. } => "second-person",
             Approval::SingleOperator => "single-operator",
+        }
+    }
+
+    /// The approving principal, or `None` when no second person approved.
+    pub fn approver(&self) -> Option<&str> {
+        match self {
+            Approval::SecondPerson { approver } => Some(approver),
+            Approval::SingleOperator => None,
         }
     }
 }
 
 /// A rule as the store holds it: the caller's rule plus what the store records.
+///
+/// `writer` and `approval` are only as true as the store that keeps them: this crate
+/// sets them from the requests' capabilities, and a store that loses, mixes up or lets
+/// anyone edit them makes them say something else.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StoredRule {
     /// The rule as written.
     pub rule: Rule,
     /// Goes up by one on every write, and never repeats for an id, even after a delete.
     pub version: u64,
-    /// The principal whose request wrote (or proposed) this version.
+    /// The principal whose request wrote this version: the proposer of an approved
+    /// proposal, or the writer of a write that took effect at once.
     pub writer: String,
-    /// How this version was approved.
+    /// How the rule's last widening write was approved. A write that does not widen
+    /// keeps the stored rule's approval: it only kept or narrowed what that approval
+    /// let through.
     pub approval: Approval,
 }
 
 impl StoredRule {
+    /// A stored rule, as a [`RuleStore::put`] builds the one it answers.
+    pub fn new(rule: Rule, version: u64, writer: impl Into<String>, approval: Approval) -> Self {
+        StoredRule {
+            rule,
+            version,
+            writer: writer.into(),
+            approval,
+        }
+    }
+
+    /// The stored rule as JSON text, record fields included: the text a store keeps,
+    /// and the same JSON a rule read answers. [`StoredRule::from_json`] reads it back.
+    pub fn to_json(&self) -> String {
+        self.to_json_value().to_string()
+    }
+
+    /// Read back what [`StoredRule::to_json`] wrote, checking the rule again exactly as
+    /// [`Rule::from_json`] checks a caller's text, and the record fields too: `version`
+    /// a whole number of at least 1, `writer` a principal IRI, `approval` one of
+    /// `second-person` (with an `approver` that is a principal IRI) or `single-operator`
+    /// (with `approver` null or absent). A store reads its rules back through this, so a
+    /// rule changed at rest is refused rather than trusted.
+    pub fn from_json(text: &[u8]) -> std::result::Result<StoredRule, RuleError> {
+        // The record fields add at most a few hundred bytes to a rule's text.
+        let mut object = json_object(text, MAX_RULE_BYTES + 2 * 1024)?;
+        let version = object
+            .remove("version")
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| {
+                RuleError::new(
+                    "version",
+                    "a stored rule's version must be a whole number from 1",
+                )
+            })?;
+        let principal_field = |value: Option<Value>, field: &'static str| match value {
+            Some(Value::String(p)) if ikigai_core::principal_scope(&p).is_ok() => Ok(p),
+            _ => Err(RuleError::new(
+                field,
+                format!("a stored rule's {field} must be a principal IRI"),
+            )),
+        };
+        let writer = principal_field(object.remove("writer"), "writer")?;
+        let approver = object.remove("approver").filter(|v| !v.is_null());
+        let approval = match object.remove("approval").as_ref().and_then(Value::as_str) {
+            Some("second-person") => Approval::SecondPerson {
+                approver: principal_field(approver, "approver")?,
+            },
+            Some("single-operator") if approver.is_none() => Approval::SingleOperator,
+            Some("single-operator") => {
+                return Err(RuleError::new(
+                    "approver",
+                    "a stored rule approved by a single operator has no approver",
+                ))
+            }
+            _ => {
+                return Err(RuleError::new(
+                    "approval",
+                    "a stored rule's approval must be second-person or single-operator",
+                ))
+            }
+        };
+        Ok(StoredRule {
+            rule: Rule::from_object(&object)?,
+            version,
+            writer,
+            approval,
+        })
+    }
+
     /// The JSON a rule read answers: the rule's fields, then `version`, `writer`,
     /// `approval` and `approver` (the approving principal, or `null` when no second
     /// person approved).
@@ -985,13 +1205,7 @@ impl StoredRule {
         object.insert("version".into(), json!(self.version));
         object.insert("writer".into(), json!(self.writer));
         object.insert("approval".into(), json!(self.approval.token()));
-        object.insert(
-            "approver".into(),
-            match &self.approval {
-                Approval::SecondPerson { approver } => json!(approver),
-                _ => Value::Null,
-            },
-        );
+        object.insert("approver".into(), json!(self.approval.approver()));
         Value::Object(object)
     }
 }
@@ -1078,8 +1292,33 @@ fn proposal_json(store: &dyn RuleStore, proposal: &Proposal) -> Result<Value> {
 /// this crate provides, for tests and for hosts that keep rules in memory; nothing here
 /// writes a file.
 ///
-/// [`put`](RuleStore::put) is the one write, a compare-and-set on the version, so two
-/// writers that read the same version end with one winner. A store must make it atomic.
+/// A store that keeps its rules as text writes [`StoredRule::to_json`] and reads back
+/// through [`StoredRule::from_json`], which checks the rule again. A proposal is kept as
+/// its rule's [`Rule::to_json`], its base version and its proposer, and rebuilt with
+/// [`Proposal::new`], which computes the same digest.
+///
+/// What a store must guarantee:
+///
+/// - [`put`](RuleStore::put) is the one write, a compare-and-set on the version, so two
+///   writers that read the same version end with one winner and one `Conflict`. It must
+///   be atomic across EVERY process that shares the store, not only within one: the
+///   check of the stored version and the write are one step.
+/// - Versions never repeat for an id. [`remove`](RuleStore::remove) drops the rule and
+///   KEEPS the highest version the id has had, so the next `put` for the id writes one
+///   more than that. A replace aimed at a deleted rule then cannot land on its
+///   successor, and a proposal made over the deleted version stays stale.
+/// - An approval runs `put`, cuts the cached reads, then [`withdraw`](RuleStore::withdraw)s
+///   the proposal. A crash (or a failed `withdraw`) after `put` leaves the applied rule
+///   and the proposal still pending. That is harmless: the proposal's base version is no
+///   longer the stored one, so approving it again is a `Conflict`. A leftover proposal
+///   to CREATE a rule becomes approvable again only if that rule is deleted, and then
+///   approving it needs another principal's approval, as every pending proposal does.
+/// - Nothing limits how many proposals are pending, and nothing removes one except
+///   applying it: a proposal stays until it is approved, however stale.
+/// - `writer`, `approval` and `approver` are only as true as the store. This crate sets
+///   them from the requests' capabilities; a store that loses them, mixes them up or
+///   lets anyone edit them at rest makes them say something else, and nothing here can
+///   tell.
 pub trait RuleStore: Send + Sync {
     /// The rule with this id.
     fn get(&self, id: &str) -> Result<Option<StoredRule>>;
@@ -1096,7 +1335,8 @@ pub trait RuleStore: Send + Sync {
         writer: &str,
         approval: Approval,
     ) -> Result<Option<StoredRule>>;
-    /// Remove the rule with this id, answering it, or `None` when there was none.
+    /// Remove the rule with this id, answering it, or `None` when there was none. The
+    /// store keeps the highest version the id has had, so versions never repeat.
     fn remove(&self, id: &str) -> Result<Option<StoredRule>>;
     /// Keep a proposal. Keeping one with the same digest again changes nothing.
     fn propose(&self, proposal: Proposal) -> Result<()>;
@@ -1104,7 +1344,8 @@ pub trait RuleStore: Send + Sync {
     fn proposal(&self, digest: &ContentId) -> Result<Option<Proposal>>;
     /// Every pending proposal, in digest order.
     fn proposals(&self) -> Result<Vec<Proposal>>;
-    /// Drop a proposal (after it is applied).
+    /// Drop a proposal (after it is applied). If it fails, the approval still stands:
+    /// the leftover proposal is stale, and approving it again is a `Conflict`.
     fn withdraw(&self, digest: &ContentId) -> Result<()>;
 }
 
@@ -1157,12 +1398,7 @@ impl RuleStore for MemoryRuleStore {
             return Ok(None);
         }
         let version = state.last_version.get(&rule.id).copied().unwrap_or(0) + 1;
-        let stored = StoredRule {
-            rule,
-            version,
-            writer: writer.to_string(),
-            approval,
-        };
+        let stored = StoredRule::new(rule, version, writer, approval);
         state.last_version.insert(stored.rule.id.clone(), version);
         state.rules.insert(stored.rule.id.clone(), stored.clone());
         Ok(Some(stored))
@@ -1197,6 +1433,7 @@ impl RuleStore for MemoryRuleStore {
 
 /// Whether a widening rule write needs a second person: the host's switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Review {
     /// A widening write is kept as a proposal until another principal approves it.
     /// The default.
@@ -1428,8 +1665,11 @@ impl RuleEndpoint {
         }
         let old = current.as_ref().map(|r| &r.rule);
         let widens = widening(old, &rule);
-        let approval = if widens.is_empty() {
-            Approval::NotWidening
+        let approval = if let (true, Some(current)) = (widens.is_empty(), &current) {
+            // The write only keeps or narrows what the last widening let through, so it
+            // keeps that widening's approval: resending the same text, or editing the
+            // reason, never erases who approved the rule.
+            current.approval.clone()
         } else if self.0.review == Review::SingleOperator {
             Approval::SingleOperator
         } else {
@@ -1816,12 +2056,17 @@ impl Endpoint for ApprovalEndpoint {
                 let now = self.0.store.get(&id).ok().flatten().map(|r| r.version);
                 stale_version(&id, proposal.base(), now)
             })?;
-        self.0.store.withdraw(&digest)?;
+        // Cut as soon as the rule is written, before anything else can fail: a cached
+        // read must never outlive the write.
         let mut touched = vec![&stored.rule];
         if let Some(old) = &old {
             touched.push(&old.rule);
         }
         cut(inv, &touched).await?;
+        // The rule is applied. If the proposal cannot be dropped, it is left stale (its
+        // base version is gone, so approving it again is a Conflict), and the answer is
+        // still the applied rule.
+        let _ = self.0.store.withdraw(&digest);
         Ok(applied(&stored))
     }
     fn name(&self) -> &str {

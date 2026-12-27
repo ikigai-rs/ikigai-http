@@ -19,7 +19,17 @@ secret yet; step 2 (ledger #3745) builds the door that does.
   that request's principal; a caller can never write `approver`.
   `Review::SingleOperator`, off by default, lets a host with one operator skip the second
   person, and the stored rule says so.
+- A write that does not widen keeps the stored rule's `approval` and `approver`: they say
+  how its last widening was approved.
 - `RuleStore` is the seam a host fills in; `MemoryRuleStore` keeps rules in memory.
+  `StoredRule::to_json` and `StoredRule::from_json` turn a stored rule into text and back,
+  record fields included, checking the rule again. An approval cuts the cached reads as
+  soon as the rule is written; a failed `withdraw` after that leaves a stale proposal and
+  still answers the applied rule.
+- `Rule`, `StoredRule`, `Use`, `Position`, `Echo` and `Review` are `#[non_exhaustive]`.
+  A `Rule` only comes from `Rule::from_json`, its fields read by method; `Use::new` and
+  `StoredRule::new` build the others. A rule path holding a character a URL always escapes
+  is refused.
 - New dependencies: `serde_json` (from 1.0.157, already in the graph through
   ikigai-core; it was a dev-dependency) and `time` (from 0.3.47, `parsing` and
   `formatting`) for RFC 3339 validity windows.
