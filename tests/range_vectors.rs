@@ -33,7 +33,7 @@ fn shared_range_vectors() {
     assert!(VECTORS.is_ascii());
     assert!(!VECTORS.contains('\r'));
     let vectors: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(vectors["version"], 1);
+    assert_eq!(vectors["version"], 2);
     check::<Range>(&vectors["range"]);
     check::<ContentRange>(&vectors["content_range"]);
     check::<IfRange>(&vectors["if_range"]);

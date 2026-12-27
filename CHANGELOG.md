@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Updated `tests/vectors/range_vectors.json` from version 1 to 2 (ledger #5230).
+The 15 new cases cover which error takes precedence in a Range list and which
+If-Range dates Rust accepts. The TypeScript (`ikigai-ts`) and Python
+(`ikigai-python`) packages copy this file verbatim.
+
 ## 0.9.1 (ledger #4683)
 
 Added shared content negotiation and entity-tag precondition functions and
