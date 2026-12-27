@@ -309,6 +309,7 @@ pub mod auth;
 pub mod base64;
 pub mod body;
 pub mod conneg;
+pub mod egress;
 #[cfg(feature = "pkce")]
 pub mod pkce;
 pub mod precondition;
@@ -527,6 +528,36 @@ pub fn net_allows_port(
     // encoded separators, so the ACL takes the stricter answer of the two readings.
     net_allows_reading(capability, host, port, path, PathReading::Raw)
         && net_allows_reading(capability, host, port, path, PathReading::Decoded)
+}
+
+/// Whether ONE net rule (`host[:port][/path-prefix]`, the text after `urn:cap:net:`)
+/// covers `host`, `port` and `path`, judged by the same parser and matcher as
+/// [`net_allows_port`] and on both of its path readings. The egress rules
+/// ([`egress`]) match their host and path through this, so the network check and the
+/// egress check can never disagree on what a host or a path prefix means. A malformed
+/// rule covers nothing.
+pub(crate) fn net_rule_covers(rule: &str, host: &str, port: Option<u16>, path: &str) -> bool {
+    let Ok(parsed) = parse_rule(rule) else {
+        return false;
+    };
+    let target = normalize_host(host);
+    [PathReading::Raw, PathReading::Decoded]
+        .into_iter()
+        .all(|reading| {
+            let segments = path_segments(path, reading);
+            parsed
+                .matches(host, target.as_ref(), port, &segments, reading)
+                .is_some()
+        })
+}
+
+/// A host in the canonical text the net ACL compares (see [`normalize_host`]), or
+/// `None` when it is not a host the URL parser accepts.
+pub(crate) fn canonical_host(host: &str) -> Option<String> {
+    match normalize_host(host)? {
+        NormHost::Domain(name) => Some(name),
+        NormHost::Ip(ip) => Some(ip),
+    }
 }
 
 /// How [`net_allows_port`] reads a path on one pass.
