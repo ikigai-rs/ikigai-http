@@ -1280,3 +1280,51 @@ fn a_stored_rule_read_parses_back_as_a_rule_once_its_record_fields_are_dropped()
     }
     assert_eq!(rule(&stored), rule(&base()));
 }
+
+#[test]
+fn endpoint_refusals_are_sentences_without_backticks_that_name_what_was_refused() {
+    let kernel = kernel(Arc::new(MemoryRuleStore::new()), Review::SecondPerson);
+    created(&kernel);
+    let proposed = write(
+        &kernel,
+        &with(base(), "port", json!(8443)),
+        Some(1),
+        &person(ALICE),
+    )
+    .unwrap();
+    let digest = body(&proposed)["digest"].as_str().unwrap().to_string();
+    let errors = [
+        write(&kernel, &base(), None, &person(ALICE)).unwrap_err(),
+        write(&kernel, &base(), Some(7), &person(ALICE)).unwrap_err(),
+        approve(&kernel, &digest, &person(ALICE)).unwrap_err(),
+        write(
+            &kernel,
+            &with(base(), "approver", json!(BOB)),
+            Some(1),
+            &person(ALICE),
+        )
+        .unwrap_err(),
+        call(
+            &kernel,
+            Verb::Source,
+            "urn:http:egress:rule:id:missing",
+            &[],
+            &person(ALICE),
+        )
+        .unwrap_err(),
+    ];
+    // This module's own text. Core's Display for InvalidArgument wraps the argument's
+    // name in backticks (invalid argument `content`: ...); ACCESSIBILITY.md records that
+    // as a Fail, so the detail is what is checked there.
+    for err in &errors {
+        let text = match err {
+            Error::InvalidArgument { detail, .. } => detail.clone(),
+            other => other.to_string(),
+        };
+        assert!(!text.contains('`'), "{text}");
+    }
+    assert!(errors[0].to_string().contains("github-api-read"));
+    assert!(errors[1].to_string().contains("version 1, not version 7"));
+    assert!(errors[2].to_string().contains(ALICE));
+    assert!(errors[4].to_string().contains("missing"));
+}

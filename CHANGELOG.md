@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+Added egress rules (ledger #5305), step 1 of the egress credential door
+(`docs/egress-credentials.md`): where a secret may be sent. Nothing reads or sends a
+secret yet; step 2 (ledger #3745) builds the door that does.
+
+- `egress::rule_space(store, review)` binds the rule atom `urn:http:egress:rule:id:{id}`
+  (`source`; `sink` to create, or to replace with `version=`; `delete`), its listings by
+  secret, by host and of everything, the pending proposals, and
+  `urn:http:egress:approval:digest:{digest}`. New scopes: `urn:cap:egress:rule:read`,
+  `urn:cap:egress:rule:write` and `urn:cap:egress:rule:approve`.
+- `egress::covers` answers whether a rule covers a request (secret, placement, method,
+  host, port, path, time) and why not, matching hosts and paths with the net ACL's own
+  matcher. `egress::widening` says how a write widens.
+- A widening write, creating a rule included, is kept as a proposal and changes nothing
+  until a different principal approves it by its digest. The stored rule's `approver` is
+  that request's principal; a caller can never write `approver`.
+  `Review::SingleOperator`, off by default, lets a host with one operator skip the second
+  person, and the stored rule says so.
+- `RuleStore` is the seam a host fills in; `MemoryRuleStore` keeps rules in memory.
+- New dependencies: `serde_json` (from 1.0.157, already in the graph through
+  ikigai-core; it was a dev-dependency) and `time` (from 0.3.47, `parsing` and
+  `formatting`) for RFC 3339 validity windows.
+
 Added an optional `pkce` feature with verifier validation and the RFC 7636 S256
 challenge, plus shared rule vectors (ledger #4243). The host supplies randomness.
 
