@@ -50,6 +50,18 @@ sha2 = { version = "0.11.0", default-features = false, optional = true }
 # `parse_http_date`, is 1.0's. No dependencies of its own; wasm-clean (it builds a
 # `SystemTime` from the epoch and never reads the wall clock).
 httpdate = "1.0.3"
+# The egress rules' JSON text (`src/egress.rs`). Already in the graph through
+# ikigai-core, so no new copy. 1.0.157 is the floor because rule text is untrusted
+# input parsed into `Value`: RUSTSEC-2026-0650 (stack overflow parsing `Value`,
+# patched in 1.0.157), RUSTSEC-2026-0649 (RawValue from a Map, 1.0.157) and
+# RUSTSEC-2026-0659 (bool map keys, 1.0.156), all dated 2026-12-06.
+serde_json = "1.0.157"
+# A rule's validity window is RFC 3339 text (`valid_from`, `valid_until`), parsed and
+# written by the vetted crate rather than by hand. 0.3.47 is the floor: RUSTSEC-2026-0009
+# (stack exhaustion parsing RFC 2822, which nothing here uses) is patched there. The
+# `parsing` and `formatting` features are what `Rfc3339` needs; no local-offset feature,
+# so it never reads the system time zone and stays wasm-clean.
+time = { version = "0.3.47", default-features = false, features = ["std", "parsing", "formatting"] }
 
 [dev-dependencies]
 futures = "0.3"
@@ -57,6 +69,3 @@ futures = "0.3"
 # and BODY-INPUTS by default since 0.12.0; 0.16.0 is the release on core 0.5
 # (0.15.0 links core 0.4, and the tests do not compile against two cores).
 ikigai-conformance = "0.16.0"
-# Reads `tests/vectors/auth_vectors.json`, the shared Authorization and base64 vectors
-# Python and Deno pin a byte-identical copy of (ledger #1857). `Value` indexing only.
-serde_json = "1"

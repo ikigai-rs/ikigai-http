@@ -270,6 +270,66 @@ has no `Display`, and a refusal names the rule, never the credential. The behavi
 is pinned by `tests/vectors/auth_vectors.json`, hand-written from the RFCs; the
 Python and Deno faces pin a byte-identical copy.
 
+## Egress rules: where a secret may be sent
+
+Step 1 of the egress credential door ([`docs/egress-credentials.md`](docs/egress-credentials.md),
+ledger #5305). A rule says that the secret `urn:secret:<name>` may be placed in one position of
+a request (`Authorization` as Bearer or Basic, one header, or one query parameter) to one exact
+host and port over `https`, with a set of methods, under one path prefix, inside a validity
+window. Nothing here reads a secret or sends one: step 2 (ledger #3745) builds the door that
+does, and calls `egress::covers` to decide.
+
+```rust
+use std::sync::Arc;
+use ikigai_http::egress::{rule_space, MemoryRuleStore, Review};
+
+// A host keeps the rules where it likes; MemoryRuleStore keeps them in memory.
+let rules = rule_space(Arc::new(MemoryRuleStore::new()), Review::SecondPerson);
+```
+
+| IRI | Verbs | Requires |
+|---|---|---|
+| `urn:http:egress:rule:id:{id}` | `source`; `sink` (create, or replace with `version=`); `delete` | `urn:cap:egress:rule:read`; `urn:cap:egress:rule:write` and `urn:cap:kernel:cut`, and a principal for `sink` |
+| `urn:http:egress:rule:secret:{name}`, `urn:http:egress:rule:host:{host}`, `urn:http:egress:rule` | `source`: the rules for a secret, for a host, and all of them | `urn:cap:egress:rule:read` |
+| `urn:http:egress:proposal:digest:{digest}`, `urn:http:egress:proposal` | `source`: pending proposals | `urn:cap:egress:rule:read` |
+| `urn:http:egress:approval:digest:{digest}` | `sink`: approve one proposal | `urn:cap:egress:rule:approve`, `urn:cap:kernel:cut`, a principal |
+
+- **Versions.** A create fails with `Conflict` when the id exists; a replace names the version
+  it replaces, or fails with `Conflict`. Two writers who read the same version end with one
+  winner and one `Conflict`.
+- **A second person is proven, never typed in.** A write that widens (a new rule, host, port,
+  method, secret or placement, a path the old prefix did not cover, a longer window, `echo`
+  moving to `redact`) is kept as a proposal and changes nothing. Another principal approves it
+  by its digest with a request of their own, and the stored rule's `approver` is that
+  request's principal. A rule's text may not carry `approver`, `writer`, `approval` or
+  `version`. The proposer cannot approve their own proposal, and a capability without a
+  principal can neither propose nor approve.
+- **One operator.** `Review::SingleOperator`, off by default, applies a widening write at once,
+  and the stored rule says `approval: single-operator` with no approver.
+- **Approval is for the last widening.** A write that does not widen applies at once and keeps
+  the stored rule's `approval` and `approver`: every later write only kept or narrowed what
+  that approval let through. `writer` is always the principal of the write that made the
+  version.
+- **What "a second person" proves.** The check proves a second *principal*. A person who holds
+  two principals, or who runs an agent with a principal of its own, can approve their own
+  proposal. Give each person one principal, and grant `urn:cap:egress:rule:approve` with that
+  in mind. Principals are compared as exact text, so mint one spelling per principal.
+- **Pending proposals.** Nothing limits how many are pending, and nothing removes one except
+  applying it.
+- **The store.** `RuleStore::put` must be atomic across every process sharing the store, and
+  `remove` must keep the id's highest version so versions never repeat. A store keeps a rule as
+  `StoredRule::to_json` and reads it back through `StoredRule::from_json`, which checks it
+  again. `writer`, `approval` and `approver` are only as true as the store.
+- **Scheme.** `covers` does not judge the scheme: the caller refuses anything but `https`
+  before asking. A `Rule` only comes from `Rule::from_json`, so every rule has passed its
+  checks.
+- **Matching.** Hosts and paths are matched by the `urn:cap:net` ACL's own code: hosts in
+  canonical form, paths by whole segments on both readings. A rule host is never a glob. A rule
+  path holding a character a URL always escapes (non-ASCII, `"`, `<`, `>`, a backtick, `{`,
+  `}`) is refused, since it could never match a request.
+- **Caching.** Rule reads and listings are cached and recomputed after any write that touches
+  them. Proposals are never cached.
+
 ## Conformance
 
 The module **passes
@@ -308,9 +368,16 @@ keep running on all eight. What it gives up is pinned by hand — the origin's l
 passes through, an unlabeled response gets the declared fallback, and a label
 with parameters is served as its bare media type.
 
+The egress rule space passes too (`tests/egress_conformance.rs`), with every check running and
+nothing waived: all seven endpoints, the rule and its three listings declared **cacheable**,
+the two proposal reads declared **live**, and `ENFORCED` and `AUTHORITY` clean, so every scope
+an action declares is the scope it enforces. What the suite cannot see (self-approval, stale
+versions, two writers at once, cuts) is in `tests/egress_rules.rs`.
+
 ## Accessibility
 
-What this crate emits that people read (failures of a request, header and range errors), the
+What this crate emits that people read (failures of a request, header and range errors, egress
+rule refusals and answers), the
 rules that text follows and how to report a barrier are in [ACCESSIBILITY.md](ACCESSIBILITY.md).
 
 ## License
