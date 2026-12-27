@@ -1045,25 +1045,33 @@ impl Proposal {
         self.digest
     }
 
-    fn to_json_value(&self) -> Value {
+    /// The JSON a proposal read answers. `current` is the rule stored under the
+    /// proposal's id now: `widens` is judged against it, and `stale` says whether it is
+    /// still the version the proposal was made over (a stale proposal is a `Conflict`
+    /// when approved).
+    fn to_json_value(&self, current: Option<&StoredRule>) -> Value {
         let digest = self.digest.to_string();
+        let stale = current.map(|c| c.version) != self.base;
+        let widens: Vec<String> = widening(current.map(|c| &c.rule), &self.rule)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         json!({
             "digest": digest,
             "proposal": format!("{PROPOSAL_DIGEST_PREFIX}{digest}"),
             "approve": format!("{APPROVAL_DIGEST_PREFIX}{digest}"),
             "proposer": self.proposer,
             "base_version": self.base,
-            "widens": widening_texts(None, &self.rule, self.base),
+            "stale": stale,
+            "widens": widens,
             "rule": Value::Object(self.rule.to_object()),
         })
     }
 }
 
-fn widening_texts(old: Option<&Rule>, new: &Rule, base: Option<u64>) -> Vec<String> {
-    if base.is_none() {
-        return vec![Widening::Created.to_string()];
-    }
-    widening(old, new).iter().map(ToString::to_string).collect()
+fn proposal_json(store: &dyn RuleStore, proposal: &Proposal) -> Result<Value> {
+    let current = store.get(&proposal.rule().id)?;
+    Ok(proposal.to_json_value(current.as_ref()))
 }
 
 /// Where the rules are kept: the seam a host fills in. [`MemoryRuleStore`] is the one
@@ -1426,8 +1434,7 @@ impl RuleEndpoint {
             Approval::SingleOperator
         } else {
             let proposal = Proposal::new(rule, expected, writer);
-            let mut answer = proposal.to_json_value();
-            answer["widens"] = json!(widens.iter().map(ToString::to_string).collect::<Vec<_>>());
+            let mut answer = proposal.to_json_value(current.as_ref());
             answer["outcome"] = json!("proposed");
             self.0.store.propose(proposal)?;
             let repr = json_answer(&answer);
@@ -1709,13 +1716,12 @@ impl Endpoint for ProposalListEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         only_source(inv, "the egress proposal listing")?;
         require(inv, READ_SCOPE, "listing egress proposals")?;
-        let items: Vec<Value> = self
-            .0
-            .store
+        let store = self.0.store.as_ref();
+        let items: Vec<Value> = store
             .proposals()?
             .iter()
-            .map(Proposal::to_json_value)
-            .collect();
+            .map(|proposal| proposal_json(store, proposal))
+            .collect::<Result<_>>()?;
         Ok(json_answer(&Value::Array(items)))
     }
     fn name(&self) -> &str {
@@ -1743,17 +1749,10 @@ impl Endpoint for ProposalEndpoint {
         let proposal = self.0.store.proposal(&digest)?.ok_or_else(|| {
             Error::NotFound(format!("there is no pending egress proposal {digest}"))
         })?;
-        let mut answer = proposal.to_json_value();
-        if let Some(base) = proposal.base() {
-            let current = self.0.store.get(&proposal.rule().id)?;
-            if let Some(current) = current.filter(|c| c.version == base) {
-                answer["widens"] = json!(widening(Some(&current.rule), proposal.rule())
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>());
-            }
-        }
-        Ok(json_answer(&answer))
+        Ok(json_answer(&proposal_json(
+            self.0.store.as_ref(),
+            &proposal,
+        )?))
     }
     fn name(&self) -> &str {
         "egress-proposal"

@@ -905,13 +905,34 @@ fn a_proposal_over_a_version_that_moved_is_a_conflict_when_approved() {
     let proposal = body(&write(&kernel, &wider, Some(1), &person(ALICE)).unwrap());
     assert_eq!(proposal["base_version"], 1);
     assert_eq!(proposal["widens"], json!(["it adds the method POST"]));
+    assert_eq!(proposal["stale"], false);
+    // A replace is described against the stored rule wherever it is read: not as a
+    // create, in the listing as in the single read.
+    let digest = proposal["digest"].as_str().unwrap().to_string();
+    let listed = body(
+        &call(
+            &kernel,
+            Verb::Source,
+            "urn:http:egress:proposal",
+            &[],
+            &person(BOB),
+        )
+        .unwrap(),
+    );
+    assert_eq!(listed[0]["widens"], json!(["it adds the method POST"]));
+    let one_iri = format!("urn:http:egress:proposal:digest:{digest}");
+    let one = body(&call(&kernel, Verb::Source, &one_iri, &[], &person(BOB)).unwrap());
+    assert_eq!(one["widens"], json!(["it adds the method POST"]));
     // Carol narrows the rule in the meantime: one person suffices, version 2.
     let narrower = with(base(), "methods", json!(["GET"]));
     let applied = write(&kernel, &narrower, Some(1), &person(CAROL)).unwrap();
     assert_eq!(outcome(&applied), "applied");
     assert_eq!(body(&applied)["approval"], "not-widening");
     assert_eq!(body(&applied)["approver"], Value::Null);
-    let err = approve(&kernel, proposal["digest"].as_str().unwrap(), &person(BOB)).unwrap_err();
+    // Read now, the proposal says it is stale.
+    let one = body(&call(&kernel, Verb::Source, &one_iri, &[], &person(BOB)).unwrap());
+    assert_eq!(one["stale"], true);
+    let err = approve(&kernel, &digest, &person(BOB)).unwrap_err();
     assert!(matches!(err, Error::Conflict(_)), "{err:?}");
     assert!(err.to_string().contains("version 2"), "{err}");
     assert_eq!(
