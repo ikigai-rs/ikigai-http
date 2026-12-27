@@ -110,6 +110,12 @@ use time::OffsetDateTime;
 
 use crate::Method;
 
+mod door;
+pub use door::{
+    door_id, door_iri, door_space, door_space_with, EgressAudit, Outcome, Secret, SecretSource,
+    UseLine, MIN_SECRET_BYTES, USE_LINE_CLASS, USE_SCOPE_PREFIX,
+};
+
 /// Reading a rule, a listing or a proposal.
 pub const READ_SCOPE: &str = "urn:cap:egress:rule:read";
 /// Creating, replacing and deleting a rule, and proposing a widening one.

@@ -838,12 +838,44 @@ impl Rule<'_> {
 }
 
 /// A single outbound request, as ikigai-http hands it to the host's transport.
-#[derive(Clone, Debug)]
+///
+/// Its `Debug` names the URL by scheme, host, port and path, and the headers by name
+/// only, since a header value, the query or userinfo may hold a credential (the egress
+/// door places secrets in them). The fields are public for the transport to read.
+///
+/// ```
+/// use ikigai_http::{HttpRequest, Method};
+/// let request = HttpRequest {
+///     method: Method::Get,
+///     url: "https://api.example.com/v1?key=an-example-value".into(),
+///     headers: vec![("Authorization".into(), "Bearer an-example-value".into())],
+///     body: Vec::new(),
+/// };
+/// let shown = format!("{request:?}");
+/// assert!(!shown.contains("an-example-value"));
+/// assert!(shown.contains("https://api.example.com/v1") && shown.contains("Authorization"));
+/// ```
+#[derive(Clone)]
 pub struct HttpRequest {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = Url::parse(&self.url)
+            .map(|url| status::url_without_secrets(&url))
+            .unwrap_or_else(|_| "(unparsable)".to_string());
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &url)
+            .field("headers", &names)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
+    }
 }
 
 /// The host transport's reply. The body is consumed once; dropping it stops reads.
@@ -897,7 +929,6 @@ pub(crate) enum Redirects<'a> {
     Plain,
     /// The plain policy, with every redirect target judged first: an error refuses the
     /// hop before anything is sent to it.
-    #[allow(dead_code)] // the egress door, next commit
     Judged(&'a (dyn Fn(&Url) -> Result<()> + Send + Sync)),
 }
 
@@ -910,7 +941,6 @@ pub(crate) enum Caching {
     Plain,
     /// Nothing is ever cacheable: no freshness, no validator, no conditional request,
     /// no failure expiry. Every answer keeps `Representation::new`'s `Always`.
-    #[allow(dead_code)] // the egress door, next commit
     Never,
 }
 
@@ -918,9 +948,7 @@ pub(crate) enum Caching {
 /// and headers.
 pub(crate) struct Sent {
     pub(crate) repr: Representation,
-    #[allow(dead_code)] // the egress door, next commit
     pub(crate) status: u16,
-    #[allow(dead_code)] // the egress door, next commit
     pub(crate) headers: Vec<(String, String)>,
 }
 
