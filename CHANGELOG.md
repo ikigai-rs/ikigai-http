@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+Added the egress door (ledger #3745), step 2 of the egress credential door
+(`docs/egress-credentials.md`): an agent sends `urn:secret:<name>` where a credential
+goes, and the door places the real value on the request at the wire. The value never
+reaches the agent, an error, the cache or a log.
+
+- `egress::door_space(transport, rules, secrets, audit)` binds `urn:http:egress:get`,
+  `:head`, `:post`, `:put`, `:patch`, `:delete`, `:propfind` and `:report`, each with its
+  method's verb. They declare `urn:cap:net:*` and `urn:cap:secret:use:*` (and
+  `urn:cap:kernel:cut` for the four writes); the door checks `urn:cap:secret:use:<name>`,
+  refuses its exclusion, and needs a principal. `door_space_with` sets the response limit.
+- New host seams: `SecretSource` (hands the door a `Secret` by name; adapt
+  `ikigai_secret::Backend::get`) and `EgressAudit` (writes a `UseLine`; adapt ikigai-log's
+  `LogHandle::write`). A host mounts no door until it supplies all three seams;
+  `ikigai_http::space` mounts none.
+- A reference is the whole `authorization=` value, a whole header value, or a whole query
+  parameter value. The secret is placed through `auth::bearer` and `auth::basic`, never a
+  second copy. Two rules covering one request are refused with `Conflict`. A secret shorter
+  than 16 bytes is refused at use.
+- Redirects are followed only for GET and HEAD to `https` on the same host and port inside
+  the same rule, never under a query rule. Answers are scanned for the value and its
+  encodings (refused, or redacted with `egress-redacted=<count>`); every error is scrubbed;
+  nothing is cached; and a use that cannot be logged is not sent.
+- `Secret`'s `Debug` is redacted. It is **not** wiped when dropped: no crate in this
+  crate's dependency graph does that.
+
+Changed: `HttpRequest`'s `Debug` no longer prints header values, the URL's query or
+userinfo, or the body (it prints the URL by scheme, host, port and path, header names and
+the body's length). The fields are unchanged. Internal: the send path of
+`HttpEndpoint::invoke` is one private function shared by the plain endpoints and the door;
+the plain endpoints behave as before.
+
+New dev-dependency: `ikigai-secret` 0.6.0, for the test that a use grant does not grant
+ikigai-secret's read.
+
 Added egress rules (ledger #5305), step 1 of the egress credential door
 (`docs/egress-credentials.md`): where a secret may be sent. Nothing reads or sends a
 secret yet; step 2 (ledger #3745) builds the door that does.

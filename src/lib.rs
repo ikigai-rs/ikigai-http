@@ -199,7 +199,8 @@
 //!
 //! The credential to authenticate with (when one is needed) is itself meant to be
 //! capability-gated — the agent gets "may call host X with credential Y", never the
-//! raw token. Credential lookup and capability-gated injection remain host concerns.
+//! raw token. The egress door ([`egress::door_space`], `urn:http:egress:{method}`) does
+//! that: the caller sends `urn:secret:<name>`, and the door places the value at the wire.
 //! The endpoints already accept headers, body content, range, and authorization
 //! arguments; see their action descriptions.
 //!

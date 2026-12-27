@@ -4,9 +4,9 @@
 //! A [`Rule`] says that the secret `urn:secret:<name>` may be placed in one position
 //! ([`Placement`]) of a request to one exact `https` host and port, with one of a set of
 //! methods, under one path prefix, inside a validity window. [`covers`] answers whether a
-//! rule covers a request, and why not when it does not. Step 2 (ledger #3745), the door
-//! that places the secret, calls it. Nothing in this module reads a secret or sends
-//! anything.
+//! rule covers a request, and why not when it does not. The egress door (ledger #3745,
+//! [`door_space`]) calls it before it reads a secret and places it; the rule endpoints
+//! read and send no secret.
 //!
 //! ## Resources
 //!

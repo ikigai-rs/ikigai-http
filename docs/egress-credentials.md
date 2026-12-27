@@ -1,16 +1,59 @@
 # The egress credential door
 
-Status: step 1 of 2 is built (ledger #5305): the egress rules, in `src/egress.rs`. That is the
-rule atom and its listings, `RuleStore` with an in-memory store, `egress::covers` (the answer
-to "does this rule cover this request"), `egress::widening`, and widening writes approved by a
-second person's own request. The PR 63 rework (2026-12-27) keeps the approval across writes
-that do not widen, cuts cached reads before an approval withdraws its proposal, closes the
-public types (`#[non_exhaustive]`, a `Rule` only from `Rule::from_json`), and states what
-the second-person check proves and what a `RuleStore` must guarantee. Step 2, the door that reads a secret and sends it, is ledger #3745
-and is not built: nothing in this crate reads a secret or sends one. The design was a spike
-(ledger #3751). Brian accepted its thirteen decisions on 2026-12-27, with one change, to
-decision 12 (see "Decisions, as accepted"). `tests/egress_facts.rs` still pins two current
-behaviors the door builds on or has to override.
+Status: **built.** Step 1 (ledger #5305) is the egress rules, in `src/egress.rs`: the rule
+atom and its listings, `RuleStore` with an in-memory store, `egress::covers`,
+`egress::widening`, and widening writes approved by a second person's own request (the PR 63
+rework kept the approval across writes that do not widen, cut cached reads before an approval
+withdraws its proposal, closed the public types, and stated what the second-person check
+proves and what a `RuleStore` must guarantee). Step 2 (ledger #3745) is the door, in
+`src/egress/door.rs`: `urn:http:egress:{method}`, mounted only by
+`egress::door_space(transport, rules, secrets, audit)`, with the `SecretSource` and
+`EgressAudit` seams, over the plain endpoints' send path (extracted from
+`HttpEndpoint::invoke` into `HttpEndpoint::send`, which takes a redirect policy and a cache
+policy). Its tests are `tests/egress_door.rs`, named by the numbers below. The design was a
+spike (ledger #3751). Brian accepted its thirteen decisions on 2026-12-27, with one change, to
+decision 12 (see "Decisions, as accepted"). `tests/egress_facts.rs` still pins two behaviors
+of the plain endpoints that the door overrides.
+
+### Where the build differs from this design
+
+Read on 2026-12-27 against ikigai-core 0.5.19, ikigai-secret 0.6.0 and ikigai-log 0.16.0.
+
+1. **Two covering rules are refused.** The design did not say which rule wins when two cover
+   one request (a bearer and a basic rule both fill `Authorization`, and their `echo` may
+   differ). The door refuses with `Conflict`, naming both rule ids, before the secret is read.
+2. **The 16-byte minimum is checked at use only** (`Conflict`), not when a rule is created:
+   `rule_space` holds no `SecretSource`, and a secret can be rotated after its rule exists.
+3. **An exclusion is checked by the door itself.** `Capability::allows` (core 0.5.19) answers
+   `true` for `urn:cap:secret:use:NAME` even when the capability also holds
+   `urn:cap:secret:use:-NAME`; it only refuses to grant the exclusion scope itself. The door
+   refuses a held exclusion explicitly. (The "use capability" section's claim that the
+   exclusion "keeps working" through `allows` alone does not hold at 0.5.19.)
+4. **When the lines are written.** The `sending` reservation is written after the rule and
+   the net ACL (steps 3 and 4) and before the secret is fetched, so a use that cannot be
+   logged fetches nothing either. A refusal at step 3 or 4 writes one final line and no
+   reservation. A refusal of the arguments (step 1) writes no line, like step 2. If the final
+   line cannot be written after a send, the answer is withheld with `Endpoint`.
+5. **Echoes in headers.** Under `echo: refuse` an echo in any response header withholds the
+   answer. Under `echo: redact` only the body is redacted; an echo in `Content-Type` (the one
+   header a caller sees, as the answer's type) is still refused, and other headers never reach
+   the caller.
+6. **Redirects** also refuse a target carrying a user name or password. Text the shared send
+   path writes (too many redirects, a body-sending method's redirect) reaches the caller with
+   its backticks dropped.
+7. **Arguments.** Every argument must be inline (a stored-content argument is refused,
+   because the door must search it). A caller's `Accept-Encoding` is replaced by `identity`.
+   A call with no reference is `InvalidArgument`. A `SecretSource` error is reported as "the
+   secret store could not be read" and its text dropped.
+8. **Conformance (test 12)** declares GET and HEAD `live`; `ikigai-conformance` 0.16.0 holds
+   `live` to cacheable verbs only and refuses it on a write. The writes are never cached
+   either: every door answer keeps `Always` (test 6).
+9. **The value is not wiped when dropped.** No crate in this crate's dependency graph wipes
+   memory (`zeroize` is not in it), so `Secret` only redacts its `Debug`. `HttpRequest`'s
+   `Debug`, which the door's placed value passes through on its way to the transport, now
+   names the URL without its query or userinfo and the headers by name only.
+10. **Rules are read with `RuleStore::all`** on every use and filtered by secret. That is fine
+    for a few hundred rules; a by-secret read, with a default body, waits for a measurement.
 
 ## The problem
 

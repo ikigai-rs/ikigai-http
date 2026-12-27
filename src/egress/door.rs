@@ -259,6 +259,83 @@ struct Seams {
 /// the host's transport and its three seams. Mount it beside [`crate::space`] and
 /// [`super::rule_space`] (usually over the same `RuleStore`); the IRIs do not overlap.
 /// Responses use the 8 MiB default limit; [`door_space_with`] sets another.
+///
+/// A complete host (the same example is in README.md):
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+///
+/// use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Request, Result, Verb};
+/// use ikigai_http::egress::{
+///     door_space, Approval, EgressAudit, MemoryRuleStore, Rule, RuleStore, Secret, SecretSource,
+///     UseLine,
+/// };
+/// use ikigai_http::{HttpRequest, HttpResponse, HttpTransport};
+///
+/// // 1. The secret source. A real host adapts `ikigai_secret::Backend::get`; this one holds
+/// //    one value, which the door alone ever reads.
+/// struct Keystore;
+/// impl SecretSource for Keystore {
+///     fn get(&self, name: &str) -> Result<Option<Secret>> {
+///         Ok((name == "github-token").then(|| Secret::new(b"an-example-token-value".to_vec())))
+///     }
+/// }
+///
+/// // 2. The audit. A real host adapts ikigai-log's `LogHandle::write` and answers an error
+/// //    when it answers `Ok(None)` (no segment open): then nothing is sent.
+/// #[derive(Default)]
+/// struct Log(Mutex<Vec<String>>);
+/// impl EgressAudit for Log {
+///     fn write(&self, line: &UseLine) -> Result<()> {
+///         self.0.lock().map_err(|_| Error::Unavailable("log".into()))?.push(line.to_string());
+///         Ok(())
+///     }
+/// }
+///
+/// // 3. The transport: the host's HTTP client, which never follows redirects itself.
+/// struct Client;
+/// #[async_trait::async_trait]
+/// impl HttpTransport for Client {
+///     async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, String> {
+///         // The value is on the request here, and only here.
+///         assert_eq!(request.headers.iter().find(|(k, _)| k == "Authorization").unwrap().1,
+///                    "Bearer an-example-token-value");
+///         Ok(HttpResponse { status: 200, headers: vec![], body: b"[]".to_vec().into() })
+///     }
+/// }
+///
+/// // The rules: the same store a host mounts `egress::rule_space` over, so rule edits
+/// // (approved by a second person) take effect on the next use.
+/// let rules = Arc::new(MemoryRuleStore::new());
+/// rules.put(
+///     Rule::from_json(br#"{"id": "github-api-read", "secret": "urn:secret:github-token",
+///         "placement": {"authorization": "bearer"}, "host": "api.github.com",
+///         "methods": ["GET", "HEAD"], "path": "/repos/ikigai-rs"}"#).unwrap(),
+///     None, "urn:agent:brian", Approval::SingleOperator,
+/// ).unwrap();
+///
+/// // All three seams, or no door.
+/// let log = Arc::new(Log::default());
+/// let kernel = Kernel::new(Arc::new(door_space(Arc::new(Client), rules, Arc::new(Keystore), log.clone())));
+///
+/// // The agent holds a use grant, a net grant and a principal; never the value.
+/// let agent = Capability::scoped([
+///     "urn:cap:secret:use:github-token",
+///     "urn:cap:net:api.github.com",
+/// ])
+/// .with_principal("urn:agent:triage")
+/// .unwrap();
+/// let get = Request::new(Verb::Source, Iri::parse("urn:http:egress:get").unwrap())
+///     .with_arg("url", ArgRef::Inline(b"https://api.github.com/repos/ikigai-rs/ikigai-http/issues".to_vec()))
+///     .with_arg("authorization", ArgRef::Inline(b"urn:secret:github-token".to_vec()));
+/// let answer = futures::executor::block_on(kernel.issue(get, &agent)).unwrap();
+/// assert_eq!(answer.bytes, b"[]");
+///
+/// // One reservation and one final line, with no value in either.
+/// let lines = log.0.lock().unwrap();
+/// assert_eq!(lines.len(), 2);
+/// assert!(lines[1].ends_with("outcome=ok status=200"));
+/// ```
 pub fn door_space(
     transport: Arc<dyn HttpTransport>,
     rules: Arc<dyn RuleStore>,
