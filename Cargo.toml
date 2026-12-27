@@ -11,6 +11,9 @@ readme = "README.md"
 keywords = ["ikigai", "roc", "resolution", "module", "http"]
 categories = ["web-programming::http-client", "wasm"]
 
+[features]
+pkce = ["dep:sha2"]
+
 [dependencies]
 # 0.2.6 supplies stale offers, origin validators, and revalidated answers; 0.2.7
 # keeps an answer that arrives already expired when it carries a validator; 0.2.9
@@ -37,6 +40,9 @@ percent-encoding = "2.1"
 # caret as a RANGE: `^0.22.0` is `<0.23.0`, a ceiling as well as a floor (field
 # guide rule 5). Pure Rust, no dependencies of its own, wasm-clean.
 base64 = "0.22.0"
+# 0.11.0 is the first 0.11 release and supplies Digest and Sha256 for S256.
+# Optional and runtime-free; default builds do not link SHA-256.
+sha2 = { version = "0.11.0", default-features = false, optional = true }
 # `Retry-After`'s HTTP-date form (RFC 9110 §10.2.3, §5.6.7: IMF-fixdate plus the two
 # obsolete forms a recipient must accept), parsed by the vetted crate rather than by
 # hand (the field guide's "do not reimplement" rule). 1.0.3 is the version already

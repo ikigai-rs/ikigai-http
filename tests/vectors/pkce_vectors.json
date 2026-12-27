@@ -1,0 +1,114 @@
+{
+  "about": "PKCE vectors hand-written from the RFC cited in each case; ASCII and LF only.",
+  "version": 1,
+  "cases": [
+    {
+      "name": "rfc7636-appendix-b",
+      "source": "RFC 7636 appendix B",
+      "verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+      "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    },
+    {
+      "name": "minimum-and-alphabet",
+      "source": "RFC 7636 section 4.1",
+      "verifier": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk-._~09",
+      "valid": true
+    },
+    {
+      "name": "maximum",
+      "source": "RFC 7636 section 4.1",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "name": "below-minimum",
+      "source": "RFC 7636 section 4.1",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    },
+    {
+      "name": "above-maximum",
+      "source": "RFC 7636 section 4.1",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    },
+    {
+      "name": "space",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+      "valid": false
+    },
+    {
+      "name": "tab",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t",
+      "valid": false
+    },
+    {
+      "name": "line-feed",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "name": "control",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u0000",
+      "valid": false
+    },
+    {
+      "name": "del",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u007f",
+      "valid": false
+    },
+    {
+      "name": "non-ascii",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u00e9",
+      "valid": false
+    },
+    {
+      "name": "plus",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa+",
+      "valid": false
+    },
+    {
+      "name": "slash",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+      "valid": false
+    },
+    {
+      "name": "equals",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+      "valid": false
+    },
+    {
+      "name": "percent",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%",
+      "valid": false
+    },
+    {
+      "name": "colon",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:",
+      "valid": false
+    },
+    {
+      "name": "question",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?",
+      "valid": false
+    },
+    {
+      "name": "hash",
+      "source": "RFC 7636 section 4.1 (unreserved only)",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#",
+      "valid": false
+    }
+  ]
+}

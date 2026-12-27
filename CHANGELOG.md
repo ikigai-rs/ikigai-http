@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Added an optional `pkce` feature with verifier validation and the RFC 7636 S256
+challenge, plus shared rule vectors (ledger #4243). The host supplies randomness.
+
 Updated `tests/vectors/range_vectors.json` from version 1 to 2 (ledger #5230).
 The 15 new cases cover which error takes precedence in a Range list and which
 If-Range dates Rust accepts. The TypeScript (`ikigai-ts`) and Python

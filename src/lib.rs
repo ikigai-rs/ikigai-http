@@ -309,6 +309,8 @@ pub mod auth;
 pub mod base64;
 pub mod body;
 pub mod conneg;
+#[cfg(feature = "pkce")]
+pub mod pkce;
 pub mod precondition;
 pub mod range;
 pub mod status;
