@@ -372,7 +372,10 @@ the agent, an error, the cache or a log.
   withholds (`Conflict`) a part of a representation (HTTP 206 or any `Content-Range`) and,
   except for HEAD, an answer whose `Content-Length` differs from the bytes that arrived. It
   scans the headers and the whole collected body for the value and for its base64 and a Basic
-  value's credentials, in both base64 alphabets with and without padding, each in any
+  value's credentials, in both base64 alphabets with and without padding, and by the base64
+  characters that depend on the value alone, so base64 of the value with other text before
+  or after it is found too (under `echo: redact` the partial character at either end is
+  replaced with it), each in any
   spelling: percent escapes in either case for any subset of characters, every JSON escape
   (`\/`, `\uXXXX`), and HTML character references. Under `echo: refuse` (the default) the
   answer is withheld with `Conflict`, saying the request was sent; under `echo: redact` each
@@ -383,7 +386,10 @@ the agent, an error, the cache or a log.
 - **Never cached.** Every answer and every failure keeps `Always`, so every use reaches the wire
   and is logged. A composition that catches a door failure is never served a stale fallback:
   "no egress rule names" (`NotFound`) hangs from `urn:http:egress:rule-set:secret:<name>`,
-  which every rule write for that secret cuts; a secret absent from the store is `Conflict`
+  which a rule written through the rule endpoints (`egress::rule_space`) for that secret
+  cuts. A host that writes to its `RuleStore` directly must cut
+  `urn:http:egress:rule-set:secret:<name>` itself, which matters most on a kernel with no
+  clock; a secret absent from the store is `Conflict`
   and an origin's 404 or 410 is `Refused`, both of which core never caches for a caller that
   catches them, with or without a clock.
 - **Thread names.** A write cuts the golden thread of the URL as the caller wrote it, with

@@ -27,7 +27,9 @@
 //! 4. The net ACL for the first hop, under the caller's capability ([`Error::Denied`]).
 //! 5. The `sending` line is written through [`EgressAudit`]. If it cannot be, nothing is
 //!    fetched or sent ([`Error::Endpoint`]).
-//! 6. The value is fetched from [`SecretSource`] (absent: [`Error::NotFound`]) and placed
+//! 6. The value is fetched from [`SecretSource`] (absent: [`Error::Conflict`], which no
+//!    composition's cache keeps; see items 14 and 16 of "Where the build differs" in
+//!    `docs/egress-credentials.md`) and placed
 //!    through [`auth::bearer`] or [`auth::basic`], as a header value, or percent-encoded
 //!    into its query parameter. A value that does not fit, is not UTF-8 or is shorter than
 //!    [`MIN_SECRET_BYTES`] is [`Error::Conflict`].
@@ -724,7 +726,17 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
 /// The value and each encoding of it the door looks for, each matched in any spelling
 /// (see [`spelled_at`]), and the bytes a spelling of one can start with. Its `Debug`
 /// redacts.
-struct Needles(Vec<String>, [bool; 256]);
+struct Needles(Vec<Needle>, [bool; 256]);
+
+/// One text the door looks for. A run of base64 characters that depend on the value
+/// alone is matched without the characters at either end that share bits with the text
+/// around it; `lead` and `tail` say whether such a character exists, and a span found
+/// takes it in, so a redaction leaves none of the value's bits.
+struct Needle {
+    text: String,
+    lead: bool,
+    tail: bool,
+}
 
 impl Default for Needles {
     fn default() -> Self {
@@ -742,25 +754,67 @@ impl fmt::Debug for Needles {
 /// found after the replacement.
 struct Inexact;
 
+/// Both base64 alphabets, for the characters a base64 needle's span takes in.
+const BASE64_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_";
+
 impl Needles {
-    /// The raw value; base64 of it in the standard and URL-safe alphabets, with and
-    /// without padding; and a Basic value's credentials in the same four forms.
+    /// The raw value, and for the value and a Basic value's credentials (`user:password`)
+    /// in the standard and URL-safe alphabets:
+    ///
+    /// - the exact encoding, with and without padding, so a standalone one is replaced
+    ///   whole;
+    /// - the characters that depend on the text alone, with the text starting 0, 1 or 2
+    ///   bytes into a base64 group: for `n` bytes at offset `k`, from `ceil(8k / 6)` to
+    ///   `floor(8 (k + n) / 6)` of the encoding of `k` bytes and the text. These are
+    ///   found whatever comes before or after the text in what was encoded.
     fn of(value: &str, basic: Option<&auth::Authorization>) -> Self {
-        let mut all: Vec<String> = vec![value.to_string()];
-        let mut standard = vec![crate::base64::encode(value.as_bytes())];
-        if let Some(auth) = basic {
-            standard.push(auth.credentials().to_string());
+        let plain = |text: String| Needle {
+            text,
+            lead: false,
+            tail: false,
+        };
+        let mut all: Vec<Needle> = vec![plain(value.to_string())];
+        let mut texts = vec![value.as_bytes().to_vec()];
+        if let Some(credentials) =
+            basic.and_then(|auth| crate::base64::decode(auth.credentials()).ok())
+        {
+            texts.push(credentials);
         }
-        for padded in standard {
-            let url_safe = padded.replace('+', "-").replace('/', "_");
-            for form in [padded, url_safe] {
-                all.push(form.trim_end_matches('=').to_string());
-                all.push(form);
+        let url_safe = |form: &str| form.replace('+', "-").replace('/', "_");
+        for text in &texts {
+            let padded = crate::base64::encode(text);
+            for form in [url_safe(&padded), padded] {
+                all.push(plain(form.trim_end_matches('=').to_string()));
+                all.push(plain(form));
+            }
+            let n = text.len();
+            for k in 0..3 {
+                let mut shifted = vec![0u8; k];
+                shifted.extend_from_slice(text);
+                let encoded = crate::base64::encode(&shifted);
+                let (from, to) = ((8 * k).div_ceil(6), 8 * (k + n) / 6);
+                if from >= to {
+                    continue;
+                }
+                let run = &encoded[from..to];
+                for form in [url_safe(run), run.to_string()] {
+                    all.push(Needle {
+                        text: form,
+                        lead: (8 * k) % 6 != 0,
+                        tail: (8 * (k + n)) % 6 != 0,
+                    });
+                }
             }
         }
-        all.retain(|n| !n.is_empty());
-        all.sort_by_key(|n| std::cmp::Reverse(n.len()));
-        all.dedup();
+        all.retain(|n| !n.text.is_empty());
+        all.sort_by(|a, b| {
+            b.text
+                .len()
+                .cmp(&a.text.len())
+                .then_with(|| a.text.cmp(&b.text))
+                .then_with(|| (b.lead, b.tail).cmp(&(a.lead, a.tail)))
+        });
+        all.dedup_by(|b, a| a.text == b.text);
         // Every spelling starts with the first character's first byte, a percent sign, a
         // backslash, an ampersand, or a plus sign for a space.
         let mut starts = [false; 256];
@@ -768,31 +822,49 @@ impl Needles {
             starts[usize::from(byte)] = true;
         }
         for needle in &all {
-            starts[usize::from(needle.as_bytes()[0])] = true;
+            starts[usize::from(needle.text.as_bytes()[0])] = true;
         }
         Needles(all, starts)
     }
 
-    /// The end of the longest needle spelled at `start`, if one is.
-    fn at(&self, haystack: &[u8], start: usize) -> Option<usize> {
+    /// The span of the longest needle spelled at `start`, if one is, taking in the
+    /// partial base64 characters at either end.
+    fn at(&self, haystack: &[u8], start: usize) -> Option<(usize, usize)> {
         if !self.1[usize::from(haystack[start])] {
             return None;
         }
         self.0
             .iter()
-            .filter_map(|needle| spelled_at(haystack, start, needle))
-            .max()
+            .filter_map(|needle| {
+                let end = spelled_at(haystack, start, &needle.text)?;
+                let from = if needle.lead {
+                    base64_char_before(haystack, start).unwrap_or(start)
+                } else {
+                    start
+                };
+                let to = if needle.tail {
+                    base64_char_after(haystack, end).unwrap_or(end)
+                } else {
+                    end
+                };
+                Some((from, to))
+            })
+            .max_by_key(|&(from, to)| (to - from, std::cmp::Reverse(from)))
     }
 
     fn found_in(&self, haystack: &[u8]) -> bool {
         (0..haystack.len()).any(|start| self.at(haystack, start).is_some())
     }
 
-    /// Every occurrence, as `(start, end)`, the longest at each start.
+    /// Every occurrence, as `(start, end)`, the longest at each start, in order of start
+    /// and the longer first.
     fn spans(&self, haystack: &[u8]) -> Vec<(usize, usize)> {
-        (0..haystack.len())
-            .filter_map(|start| self.at(haystack, start).map(|end| (start, end)))
-            .collect()
+        let mut spans: Vec<(usize, usize)> = (0..haystack.len())
+            .filter_map(|start| self.at(haystack, start))
+            .collect();
+        spans.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        spans.dedup();
+        spans
     }
 
     /// Replace every occurrence with `marker`, answering the new bytes and how many
@@ -817,19 +889,47 @@ impl Needles {
         Ok((out, chosen.len()))
     }
 
-    /// Error text with every occurrence replaced; overlapping occurrences are replaced
-    /// as one.
+    /// Error text with every occurrence replaced (overlapping occurrences are replaced
+    /// as one) and its backticks dropped. Dropping a backtick can join a value it split,
+    /// so the text is scrubbed once more after; if anything is still found, the text is
+    /// the marker alone.
     fn scrub_text(&self, text: &str, marker: &str) -> String {
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in self.spans(text.as_bytes()) {
-            match merged.last_mut() {
-                Some(last) if start < last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
+        let once = |text: &str| {
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (start, end) in self.spans(text.as_bytes()) {
+                match merged.last_mut() {
+                    Some(last) if start < last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
             }
+            String::from_utf8_lossy(&splice(text.as_bytes(), &merged, marker.as_bytes()))
+                .into_owned()
+        };
+        let out = once(&once(text).replace('`', ""));
+        if self.found_in(out.as_bytes()) {
+            return marker.to_string();
         }
-        let out = splice(text.as_bytes(), &merged, marker.as_bytes());
-        String::from_utf8_lossy(&out).replace('`', "")
+        out
     }
+}
+
+/// Where the spelling of a base64 character (either alphabet) that ends at `end`
+/// starts, the longest such spelling.
+fn base64_char_before(haystack: &[u8], end: usize) -> Option<usize> {
+    (end.saturating_sub(12)..end).find(|&from| {
+        BASE64_CHARS
+            .chars()
+            .any(|c| char_ends(haystack, from, c).contains(&end))
+    })
+}
+
+/// Where the spelling of a base64 character (either alphabet) at `start` ends, the
+/// longest such spelling.
+fn base64_char_after(haystack: &[u8], start: usize) -> Option<usize> {
+    BASE64_CHARS
+        .chars()
+        .flat_map(|c| char_ends(haystack, start, c))
+        .max()
 }
 
 fn splice(bytes: &[u8], spans: &[(usize, usize)], marker: &[u8]) -> Vec<u8> {

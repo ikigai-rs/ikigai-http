@@ -38,6 +38,12 @@ reaches the agent, an error, the cache or a log.
   answers an absent secret with `Conflict` and an origin's 404 or 410 with `Refused`, so a
   composition that catches one is never served a stale fallback; and declares
   `urn:cap:principal:*`.
+- From the second review (PR 64 rework 2): base64 of the value with other text after or
+  before it (the value starting 0, 1 or 2 bytes into a base64 group) is found by the
+  characters that depend on the value alone, for the value and for Basic credentials in
+  both alphabets; under `echo: redact` the partial character at either end is replaced
+  with it, and an exact encoding is still replaced whole with its padding. Error text is
+  scrubbed again after its backticks are dropped, so a value a backtick split is replaced.
 
 Changed: `HttpRequest`'s `Debug` no longer prints header values, the URL's query or
 userinfo, or the body (it prints the URL by scheme, host, port and path, header names and

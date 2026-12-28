@@ -77,26 +77,38 @@ The first review of PR 64 (2026-12-27) added these; each has a test in
     it into a second `Authorization` header. A control character (tab included) in
     `accept`, `authorization`, `content_type` or any line of `headers=` is refused with
     `InvalidArgument`.
-14. **The scan matches every common spelling** (rework 4). The needles are the raw value,
-    its base64 and a Basic value's credentials, each in the standard and URL-safe alphabets,
-    with and without padding. Each needle matches with every character in any of these
+14. **The scan matches every common spelling** (reworks 4 and 2.1). The needles are the raw
+    value, its base64 and a Basic value's credentials, each in the standard and URL-safe
+    alphabets, with and without padding. Base64 of a text of `n` bytes is also matched by the
+    characters that depend on that text alone, `floor(8n / 6)` of them, so base64 of the value
+    with anything after it (`base64(value + "}")`) is found; and the same for the text
+    starting 1 or 2 bytes into a base64 group (the characters from `ceil(8k / 6)` to
+    `floor(8(k + n) / 6)` of the encoding at offset `k`), so base64 of the value with anything
+    before it is found too. Under `echo: redact` the replaced span takes in the character at either
+    end that still holds bits of the value (up to 4), and an exact standalone encoding is
+    replaced whole, padding included. Each needle matches with every character in any of these
     spellings, mixed freely: itself; its UTF-8 bytes as percent escapes in either case (any
-    subset of characters escaped, `+` for a space); a JSON escape (`\"`, `\\`, `\/`, the
-    short control escapes, `\uXXXX` in either case, surrogate pairs); an HTML character
-    reference (decimal, hex in either case, or `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
-    `&sol;`, `&equals;`, `&plus;`, `&percnt;`, `&colon;`, `&num;`, `&quest;`, `&lowbar;`,
-    `&period;`). The same matcher scrubs every error, so a refused redirect whose path spells
-    the value partly percent-encoded is scrubbed too. Under `echo: redact`, an answer where
-    an occurrence cannot be replaced exactly (two occurrences overlap, or one is still found
-    after replacing) is withheld with `Conflict`.
+    subset of characters escaped, `+` for a space); a JSON escape (`\"`, `\\`, `\/`, the short
+    control escapes, `\uXXXX` in either case, surrogate pairs); an HTML character reference
+    (decimal, hex in either case, or `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&sol;`,
+    `&equals;`, `&plus;`, `&percnt;`, `&colon;`, `&num;`, `&quest;`, `&lowbar;`, `&period;`).
+    The same matcher scrubs every error, so a refused redirect whose path spells the value
+    partly percent-encoded is scrubbed too. Error text has its backticks dropped after the
+    replacement and is scrubbed once more, so a value a backtick had split is replaced too.
+    Under `echo: redact`, an answer where an occurrence cannot be replaced exactly (two
+    occurrences overlap, or one is still found after replacing) is withheld with `Conflict`.
     **Still not detected:** an encoding applied twice (`%2541`, JSON inside a percent-encoded
-    string), the value's base64 when it starts at an offset that is not a multiple of three
-    inside a longer base64 text, base64 broken across lines (MIME line folding), base32, hex,
-    UTF-16, quoted-printable, any other compression than the refused `Content-Encoding`
-    (a gzip file served as `application/octet-stream`), a change of letter case, a value split
-    by inserted characters, and anything derived from the value (a hash, a signature,
-    a prefix shorter than the whole). An origin that wants to leak the credential can; the
-    scan catches an origin that reflects it.
+    string); HTML character references without the closing semicolon (`&#47` before a letter),
+    named ones in upper case (`&AMP;`, `&QUOT;`), named ones other than those above (`&bsol;`,
+    `&excl;`, `&dollar;`, `&lpar;` and the rest of HTML's named references), and numeric ones
+    with more leading zeros than fit in the ten characters the scan reads between `&` and `;`
+    (`&#00000000047;`); the escapes of programming languages, `\xNN` (Python, JavaScript, C)
+    and `\u{...}` (Rust, JavaScript, Swift); base64 broken across lines (MIME line folding),
+    base32, hex, UTF-16, quoted-printable, any other compression than the refused
+    `Content-Encoding` (a gzip file served as `application/octet-stream`), a change of letter
+    case, a value split by inserted characters, and anything derived from the value (a hash, a
+    signature, a prefix shorter than the whole). An origin that wants to leak the credential
+    can; the scan catches an origin that reflects it.
 15. **A body cut short is withheld** (rework 5). For every method but HEAD, an answer whose
     `Content-Length` differs from the bytes collected is withheld with `Conflict` (a 304 is
     exempt: its length is the selected representation's).
@@ -105,9 +117,12 @@ The first review of PR 64 (2026-12-27) added these; each has a test in
     failure read something volatile; on a kernel with a clock the door's own clock read makes
     it volatile, and on one without a clock nothing does. So: "no egress rule names" stays
     `NotFound` and hangs from `urn:http:egress:rule-set:secret:<name>`, the thread every rule
-    write for that secret cuts; **a secret absent from the store is `Conflict`** (the design
-    said `NotFound`: no write the kernel sees creates a secret, so there is no thread to
-    hang it from); and **an origin's 404 or 410 is `Refused`** (the plain endpoints'
+    written through the rule endpoints (`egress::rule_space`) for that secret cuts. A host
+    that writes to its `RuleStore` directly, outside the kernel, must cut
+    `urn:http:egress:rule-set:secret:<name>` itself; this matters most on a kernel with no
+    clock, where nothing else makes the cached fallback stale; **a secret absent from the
+    store is `Conflict`** (the design said `NotFound`: no write the kernel sees creates a
+    secret, so there is no thread to hang it from); and **an origin's 404 or 410 is `Refused`** (the plain endpoints'
     `NotFound`: under a credential a 404 can mean the credential may not see the resource).
     Core never caches a caller that catches `Conflict` or `Refused`, with or without a clock.
 17. **The final line names the status on an error** (rework 7): `status=` is written
@@ -393,7 +408,9 @@ The order matters, because a refusal must not reveal more than the caller is ent
    covers the request, it is `Denied`.
 4. Run the net ACL for the first hop under the caller's capability (`src/lib.rs:876-888`). A
    failure is `Denied`.
-5. Fetch the value from `SecretSource`. An absent secret is `NotFound`.
+5. Fetch the value from `SecretSource`. An absent secret is `NotFound`. (As built it is
+   `Conflict`, so a composition that catches it is never served from the cache; see "Where
+   the build differs", item 16.)
 6. Place it through `auth` or the header and query rules above. A value that does not fit is
    `Conflict` (see below).
 7. Send, follow redirects under the door's policy, and map the status through
@@ -430,7 +447,10 @@ and an answer with any other `Content-Encoding` is refused with `Conflict`, beca
 compressed body cannot be scanned.
 
 **What it looks for.** The raw value, and each encoding of it the door itself produced or an
-origin commonly reflects:
+origin commonly reflects. (As built, each of these is matched in every common spelling, and
+base64 is matched by the characters that depend on the value alone, whatever is encoded
+around it; see "Where the build differs", item 14, for the full list and what is still not
+detected.)
 
 - the raw bytes;
 - `Authorization::credentials()` for Basic, which is base64 of `user:password`
