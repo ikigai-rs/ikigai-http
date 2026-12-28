@@ -2215,7 +2215,7 @@ mod scan_tests {
     fn longest_stretch<F: std::future::Future>(scan: F) -> (std::time::Duration, F::Output) {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut scan = Box::pin(scan);
+        let mut scan = std::pin::pin!(scan);
         let mut longest = std::time::Duration::ZERO;
         loop {
             let t = std::time::Instant::now();
@@ -2268,7 +2268,7 @@ mod scan_tests {
         let body = vec![SECRET.as_bytes()[0]; 1 << 20];
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut scan = Box::pin(needles.found_in_yielding(&body));
+        let mut scan = std::pin::pin!(needles.found_in_yielding(&body));
         let mut pendings = 0;
         while std::future::Future::poll(scan.as_mut(), &mut cx).is_pending() {
             pendings += 1;
