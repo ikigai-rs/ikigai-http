@@ -33,9 +33,26 @@
 //!
 //! ## Grants
 //!
-//! [`Grant::ClientCredentials`] (RFC 6749 section 4.4) is the only grant in this build.
-//! There is no implicit and no password grant (RFC 9700 section 2.1.2 and 2.4), and
-//! none will be added.
+//! - [`Grant::ClientCredentials`] (RFC 6749 section 4.4).
+//! - [`Grant::RefreshToken`] (RFC 6749 section 6), with rotation: the refresh token lives
+//!   in a [`RefreshTokenStore`] the host provides, and a new one the server answers
+//!   replaces the old one in one step ([`RefreshTokenStore::replace`]). A refresh token
+//!   the server refuses (`invalid_grant`), or one another user of the store replaced
+//!   while this client was using it, is treated as a reuse and so as a compromise: the
+//!   client stops, and every use answers a sentence saying a person must sign in again,
+//!   until the host calls [`TokenSource::resume`].
+//!
+//! The device grant (RFC 8628) and the authorization code grant with PKCE are not in this
+//! build. There is no implicit and no password grant (RFC 9700 sections 2.1.2 and 2.4),
+//! and none will be added.
+//!
+//! ## Where a refresh token is kept
+//!
+//! The host chooses. [`MemoryRefreshTokenStore`] keeps it in memory, for tests and for
+//! a host that signs in again after every restart: a rotated refresh token is lost at a
+//! restart, and the one the host loads again has already been used, so the server
+//! refuses it and the client stops. A host that must survive a restart provides a
+//! durable store whose `replace` is atomic (a compare-and-swap in one transaction).
 //!
 //! ## Renewal
 //!
@@ -66,7 +83,7 @@ use futures_util::lock::Mutex;
 use ikigai_core::{Clock, Error, Result, Time};
 use oauth2::basic::{BasicClient, BasicErrorResponseType, BasicTokenType};
 use oauth2::{
-    AsyncHttpClient, AuthType, ClientId, ClientSecret, RequestTokenError, Scope,
+    AsyncHttpClient, AuthType, ClientId, ClientSecret, RefreshToken, RequestTokenError, Scope,
     StandardErrorResponse, TokenResponse, TokenUrl,
 };
 use url::Url;
@@ -93,12 +110,90 @@ pub enum Grant {
     /// its own secret and receives a token for itself. It needs
     /// [`TokenClient::with_client_secret`].
     ClientCredentials,
+    /// The refresh token grant (RFC 6749 section 6): the refresh token named `name` in
+    /// `store` is exchanged for an access token, and a new refresh token the server
+    /// answers replaces it. A client secret is optional (a public client has none).
+    RefreshToken {
+        /// Where the refresh token is kept.
+        store: Arc<dyn RefreshTokenStore>,
+        /// Its name in the store.
+        name: String,
+    },
 }
 
 impl fmt::Debug for Grant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Grant::ClientCredentials => f.write_str("ClientCredentials"),
+            Grant::RefreshToken { name, .. } => f
+                .debug_struct("RefreshToken")
+                .field("name", name)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Where a refresh token is kept: the host's seam. Both methods are called with the
+/// client's lock held, so one [`TokenSource`] never calls them concurrently for a name;
+/// two sources (two processes) sharing a durable store may.
+pub trait RefreshTokenStore: Send + Sync {
+    /// The refresh token named `name`, or `None` when there is none.
+    fn read(&self, name: &str) -> Result<Option<Secret>>;
+
+    /// Replace the refresh token named `name` with `new`, if and only if it is still
+    /// `old`, in one step: answer `true` when it was replaced, `false` when the stored
+    /// token is no longer `old` (another user of the store refreshed with it first).
+    fn replace(&self, name: &str, old: &Secret, new: Secret) -> Result<bool>;
+}
+
+/// A [`RefreshTokenStore`] in memory, for tests and for a host that signs in again after
+/// every restart. Everything in it is lost when the process ends.
+#[derive(Default)]
+pub struct MemoryRefreshTokenStore(std::sync::Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl fmt::Debug for MemoryRefreshTokenStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MemoryRefreshTokenStore(<redacted>)")
+    }
+}
+
+impl MemoryRefreshTokenStore {
+    /// An empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Put a refresh token under `name`, replacing any: what a host does after a person
+    /// signs in.
+    pub fn insert(&self, name: &str, token: Secret) {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(name.to_string(), token.bytes().to_vec());
+    }
+}
+
+impl RefreshTokenStore for MemoryRefreshTokenStore {
+    fn read(&self, name: &str) -> Result<Option<Secret>> {
+        let map = self
+            .0
+            .lock()
+            .map_err(|_| Error::Unavailable("the refresh token store is unusable".into()))?;
+        Ok(map.get(name).map(|bytes| Secret::new(bytes.clone())))
+    }
+
+    fn replace(&self, name: &str, old: &Secret, new: Secret) -> Result<bool> {
+        let mut map = self
+            .0
+            .lock()
+            .map_err(|_| Error::Unavailable("the refresh token store is unusable".into()))?;
+        match map.get_mut(name) {
+            Some(current) if current.as_slice() == old.bytes() => {
+                *current = new.bytes().to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -222,6 +317,23 @@ enum State {
     Empty,
     /// A token, handed out until `renew_at` on the clock.
     Held { token: Vec<u8>, renew_at: Time },
+    /// The client stopped: a refresh token was reused. Every use answers this error
+    /// until [`TokenSource::resume`].
+    Stopped(Error),
+}
+
+/// Why a token request gave no token.
+enum Failed {
+    /// Nothing changed; the next use asks again.
+    Retry(Error),
+    /// The client stops.
+    Stop(Error),
+}
+
+impl From<Error> for Failed {
+    fn from(error: Error) -> Self {
+        Failed::Retry(error)
+    }
 }
 
 struct Managed {
@@ -293,16 +405,41 @@ impl TokenSource {
     async fn token(&self, name: &str, managed: &Managed) -> Result<Secret> {
         self.refuse_query_placement(name)?;
         let mut state = managed.state.lock().await;
-        if let State::Held { token, renew_at } = &*state {
-            if self.now() < *renew_at {
+        match &*state {
+            State::Held { token, renew_at } if self.now() < *renew_at => {
                 return Ok(Secret::new(token.clone()));
             }
+            State::Stopped(error) => return Err(error.clone()),
+            _ => {}
         }
         *state = State::Empty;
-        let (token, renew_at) = self.request(name, &managed.client).await?;
-        let answer = Secret::new(token.clone());
-        *state = State::Held { token, renew_at };
-        Ok(answer)
+        match self.request(name, &managed.client).await {
+            Ok((token, renew_at)) => {
+                let answer = Secret::new(token.clone());
+                *state = State::Held { token, renew_at };
+                Ok(answer)
+            }
+            Err(Failed::Retry(error)) => Err(error),
+            Err(Failed::Stop(error)) => {
+                *state = State::Stopped(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Start a stopped client again, after a person signed in and the host put a new
+    /// refresh token in the store. Answers `false` when no client has this name. A
+    /// client that has not stopped is not changed.
+    pub async fn resume(&self, name: &str) -> bool {
+        let name = name.trim_start_matches("urn:secret:");
+        let Some(managed) = self.clients.get(name) else {
+            return false;
+        };
+        let mut state = managed.state.lock().await;
+        if matches!(*state, State::Stopped(_)) {
+            *state = State::Empty;
+        }
+        true
     }
 
     /// RFC 9700 section 2.5: no access token in a URL. A rule that would put it in one
@@ -409,7 +546,11 @@ impl TokenSource {
 
     /// One token request, built and read by the library. Answers the token and when to
     /// renew it.
-    async fn request(&self, name: &str, client: &TokenClient) -> Result<(Vec<u8>, Time)> {
+    async fn request(
+        &self,
+        name: &str,
+        client: &TokenClient,
+    ) -> std::result::Result<(Vec<u8>, Time), Failed> {
         let secret = self.client_secret(name, client)?;
         let token_url = TokenUrl::from_url(client.token_url.clone());
         let mut oauth = BasicClient::new(ClientId::new(client.client_id.clone()))
@@ -423,36 +564,103 @@ impl TokenSource {
             transport: self.transport.clone(),
             token_url: client.token_url.clone(),
         };
-        let answer = match client.grant {
-            Grant::ClientCredentials => {
-                if client.client_secret.is_none() {
-                    return Err(Error::InvalidArgument {
-                        name: "client_secret".into(),
-                        detail: format!(
+        let response =
+            match client.grant {
+                Grant::ClientCredentials => {
+                    if client.client_secret.is_none() {
+                        return Err(Error::InvalidArgument {
+                            name: "client_secret".into(),
+                            detail: format!(
                             "the client credentials grant for urn:secret:{name} needs a client \
                              secret"
                         ),
-                    });
+                        }
+                        .into());
+                    }
+                    oauth
+                        .exchange_client_credentials()
+                        .add_scopes(scopes)
+                        .request_async(&http)
+                        .await
+                        .map_err(|e| Failed::Retry(refused(name, client, e)))?
                 }
-                oauth
-                    .exchange_client_credentials()
-                    .add_scopes(scopes)
-                    .request_async(&http)
-                    .await
-            }
-        };
-        let response = answer.map_err(|e| refused(name, client, e))?;
+                Grant::RefreshToken {
+                    ref store,
+                    name: ref stored,
+                } => {
+                    let old = store
+                        .read(stored)
+                        .map_err(|_| {
+                            Error::Endpoint(format!(
+                                "the refresh token store could not be read for urn:secret:{name}, \
+                             so no access token was obtained"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            Error::Conflict(format!(
+                                "the refresh token store holds no refresh token for \
+                             urn:secret:{name}; a person must sign in to grant one"
+                            ))
+                        })?;
+                    let text = String::from_utf8(old.bytes().to_vec()).map_err(|_| {
+                        Error::Conflict(format!(
+                            "the refresh token for urn:secret:{name} is not UTF-8 text; a person \
+                         must sign in again to grant a new one"
+                        ))
+                    })?;
+                    let presented = RefreshToken::new(text);
+                    let response = oauth
+                        .exchange_refresh_token(&presented)
+                        .add_scopes(scopes)
+                        .request_async(&http)
+                        .await
+                        .map_err(|e| match e {
+                            RequestTokenError::ServerResponse(ref answer)
+                                if *answer.error() == BasicErrorResponseType::InvalidGrant =>
+                            {
+                                Failed::Stop(reused(
+                                    name,
+                                    client,
+                                    "the authorization server refused it",
+                                ))
+                            }
+                            other => Failed::Retry(refused(name, client, other)),
+                        })?;
+                    // The old token is spent once the server answered: store the new one
+                    // before anything else can refuse this answer.
+                    if let Some(next) = response.refresh_token() {
+                        let next = Secret::new(next.secret().as_bytes().to_vec());
+                        match store.replace(stored, &old, next) {
+                            Ok(true) => {}
+                            Ok(false) => return Err(Failed::Stop(reused(
+                                name,
+                                client,
+                                "another user of the refresh token store replaced it while this \
+                                 client was using it",
+                            ))),
+                            Err(_) => {
+                                return Err(Failed::Stop(Error::Conflict(format!(
+                                    "the new refresh token for urn:secret:{name} could not be \
+                                 stored, and the old one is spent, so the client has stopped; \
+                                 a person must sign in again to grant a new refresh token"
+                                ))))
+                            }
+                        }
+                    }
+                    response
+                }
+            };
         match response.token_type() {
             BasicTokenType::Bearer => {}
             BasicTokenType::Extension(kind) if kind == "dpop" => {
-                return Err(needs_dpop(name, client))
+                return Err(Failed::Retry(needs_dpop(name, client)))
             }
             _ => {
-                return Err(Error::Conflict(format!(
+                return Err(Failed::Retry(Error::Conflict(format!(
                     "the token endpoint {} issued a token of a type other than Bearer for \
                      urn:secret:{name}, which this client does not use",
                     client.endpoint()
-                )))
+                ))))
             }
         }
         let lifetime = response.expires_in().unwrap_or(client.assumed_lifetime);
@@ -503,6 +711,17 @@ impl SecretSource for TokenSource {
 // ---------------------------------------------------------------------------------
 // Errors, in words, without any part of the answer
 // ---------------------------------------------------------------------------------
+
+/// A refresh token was used twice, or may have been: `why` says how it was found.
+fn reused(name: &str, client: &TokenClient, why: &str) -> Error {
+    Error::Conflict(format!(
+        "the refresh token for urn:secret:{name} at {} may have been used twice ({why}), so it \
+         is treated as compromised and the client has stopped; a person must sign in again to \
+         grant a new refresh token, and should revoke this client's tokens at the authorization \
+         server if they did not expect this",
+        client.endpoint()
+    ))
+}
 
 fn needs_dpop(name: &str, client: &TokenClient) -> Error {
     Error::Denied(
