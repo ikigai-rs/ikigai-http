@@ -85,6 +85,13 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   authorization server if they did not expect this". When the client id is changed by form
   encoding, the refusal for the client secret's rule says so: "(a rule's user holds the
   client id in form encoding, here a+b%40c)". The door passes them on as they stand.
+- **Sign-in refusals** (`src/oauth/signin.rs`, feature `oauth`, ledger #5371): one sentence
+  each, naming the secret and never a token, code, verifier or device code ("the sign-in
+  answer for urn:secret:billing-api was refused: it came back to another address than the
+  registered redirect", "the person declined the sign-in for urn:secret:billing-api, so no
+  refresh token was granted", "the sign-in for urn:secret:billing-api expired before the
+  person finished it; start again"). The device grant's user code and address are for the
+  host to show; this crate builds no page.
 - **Documentation**: `README.md`, this file, contributor guidance and Rust API documentation,
   read on GitHub, in an editor or through rustdoc.
 - **Endpoint descriptions**: the titles and summaries of the eight method endpoints and the

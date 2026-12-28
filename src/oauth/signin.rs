@@ -24,17 +24,28 @@ use std::time::Duration;
 
 use chrono::TimeZone;
 use ikigai_core::{Error, Result, Time};
-use oauth2::basic::{BasicClient, BasicTokenResponse};
+use oauth2::basic::{BasicClient, BasicErrorResponseType, BasicTokenResponse};
 use oauth2::{
-    AuthType, ClientId, DeviceAuthorizationUrl, DeviceCodeErrorResponseType, RequestTokenError,
-    Scope, StandardDeviceAuthorizationResponse, TokenResponse, TokenUrl,
+    AuthType, AuthUrl, AuthorizationCode, ClientId, CsrfToken, DeviceAuthorizationUrl,
+    DeviceCodeErrorResponseType, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    RequestTokenError, Scope, StandardDeviceAuthorizationResponse, TokenResponse, TokenUrl,
 };
 use url::Url;
 
 use super::{Env, Grant, Managed, TokenClient, TokenSource, Wire};
 use crate::egress::Secret;
 
+/// The library's client with an authorization and a token endpoint set.
+type CodeClient = BasicClient<
+    oauth2::EndpointSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointSet,
+>;
+
 const DEFAULT_MAX_OPEN: usize = 16;
+const DEFAULT_CODE_LIFETIME: Duration = Duration::from_secs(600);
 
 /// What a sign-in holds while it is open.
 enum Open {
@@ -42,12 +53,17 @@ enum Open {
         response: StandardDeviceAuthorizationResponse,
         until: Time,
     },
+    /// An authorization code sign-in, keyed by its `state`. The verifier is the library's.
+    Code {
+        verifier: PkceCodeVerifier,
+        until: Time,
+    },
 }
 
 impl Open {
     fn until(&self) -> Time {
         match self {
-            Open::Device { until, .. } => *until,
+            Open::Device { until, .. } | Open::Code { until, .. } => *until,
         }
     }
 }
@@ -57,6 +73,11 @@ pub struct SignIn {
     tokens: Arc<TokenSource>,
     name: String,
     device_url: Option<Url>,
+    authorize_url: Option<Url>,
+    redirect: Option<Url>,
+    issuer: Option<String>,
+    issuer_sent: bool,
+    code_lifetime: Duration,
     max_open: usize,
     open: Mutex<BTreeMap<String, Open>>,
     next: AtomicU64,
@@ -141,6 +162,11 @@ impl SignIn {
             tokens,
             name,
             device_url: None,
+            authorize_url: None,
+            redirect: None,
+            issuer: None,
+            issuer_sent: false,
+            code_lifetime: DEFAULT_CODE_LIFETIME,
             max_open: DEFAULT_MAX_OPEN,
             open: Mutex::new(BTreeMap::new()),
             next: AtomicU64::new(0),
@@ -151,6 +177,48 @@ impl SignIn {
     pub fn with_device_url(mut self, device_url: &str) -> Result<Self> {
         self.device_url = Some(https_url("device_url", device_url)?);
         Ok(self)
+    }
+
+    /// The authorization endpoint (an absolute `https` URL) and the exact redirect address
+    /// registered for this client: `https`, or `http` on a loopback address for a native
+    /// host (RFC 8252 section 7.3), without a query or a fragment.
+    pub fn with_authorization(mut self, authorize_url: &str, redirect: &str) -> Result<Self> {
+        self.authorize_url = Some(https_url("authorize_url", authorize_url)?);
+        let invalid = |detail: &str| Error::InvalidArgument {
+            name: "redirect".into(),
+            detail: detail.into(),
+        };
+        let url =
+            Url::parse(redirect).map_err(|_| invalid("the address is not an absolute URL"))?;
+        let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+        if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
+            return Err(invalid(
+                "the redirect address must be https, or http on a loopback address",
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() || url.host_str().is_none() {
+            return Err(invalid(
+                "the redirect address must have a host and no query or fragment",
+            ));
+        }
+        self.redirect = Some(url);
+        Ok(self)
+    }
+
+    /// The authorization server's issuer identifier (RFC 9207). An answer's `iss` must be
+    /// exactly this when it has one; with `server_sends_iss` (the server's metadata says
+    /// `authorization_response_iss_parameter_supported`) an answer without one is refused.
+    pub fn with_issuer(mut self, issuer: &str, server_sends_iss: bool) -> Self {
+        self.issuer = Some(issuer.to_string());
+        self.issuer_sent = server_sends_iss;
+        self
+    }
+
+    /// How long an authorization code sign-in stays open for the person to finish. Ten
+    /// minutes by default.
+    pub fn with_code_lifetime(mut self, lifetime: Duration) -> Self {
+        self.code_lifetime = lifetime;
+        self
     }
 
     /// At most this many sign-ins are open at once; another start is refused until one
@@ -215,6 +283,186 @@ impl SignIn {
             });
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------------
+    // The authorization code grant with PKCE (RFC 6749 section 4.1, RFC 7636 S256)
+    // -----------------------------------------------------------------------------
+
+    /// Start an authorization code sign-in: answer the address the host opens (or
+    /// redirects the person's browser to). The library generates the `state` and the PKCE
+    /// verifier and sends the S256 challenge; the verifier never leaves this module.
+    pub fn authorize(&self) -> Result<String> {
+        self.begin(PkceCodeChallenge::new_random_sha256())
+    }
+
+    /// [`SignIn::authorize`] with a verifier from elsewhere. It is checked by
+    /// [`crate::pkce::validate_verifier`] first, since the library checks only its length
+    /// (and panics on a wrong one); prefer [`SignIn::authorize`], whose verifier is the
+    /// library's own.
+    pub fn authorize_with_verifier(&self, verifier: &str) -> Result<String> {
+        crate::pkce::validate_verifier(verifier).map_err(|error| Error::InvalidArgument {
+            name: "verifier".into(),
+            detail: error.to_string(),
+        })?;
+        let verifier = PkceCodeVerifier::new(verifier.to_string());
+        let challenge = PkceCodeChallenge::from_code_verifier_sha256(&verifier);
+        self.begin((challenge, verifier))
+    }
+
+    fn code_client(&self) -> Result<(CodeClient, Url)> {
+        let (Some(authorize_url), Some(redirect)) = (&self.authorize_url, &self.redirect) else {
+            return Err(Error::InvalidArgument {
+                name: "authorize_url".into(),
+                detail: format!(
+                    "no authorization endpoint and redirect address are set for the sign-in of \
+                     urn:secret:{}",
+                    self.name
+                ),
+            });
+        };
+        let client = self.client();
+        let oauth = BasicClient::new(ClientId::new(client.client_id.clone()))
+            .set_auth_type(AuthType::BasicAuth)
+            .set_auth_uri(AuthUrl::from_url(authorize_url.clone()))
+            .set_token_uri(TokenUrl::from_url(client.token_url.clone()))
+            .set_redirect_uri(RedirectUrl::from_url(redirect.clone()));
+        Ok((oauth, redirect.clone()))
+    }
+
+    fn begin(
+        &self,
+        (challenge, verifier): (PkceCodeChallenge, PkceCodeVerifier),
+    ) -> Result<String> {
+        let (oauth, _) = self.code_client()?;
+        self.room()?;
+        let (url, state) = oauth
+            .authorize_url(CsrfToken::new_random)
+            .add_scopes(self.client().scopes.iter().cloned().map(Scope::new))
+            .set_pkce_challenge(challenge)
+            .url();
+        let until = after(self.env().now(), self.code_lifetime);
+        self.open()
+            .insert(state.secret().clone(), Open::Code { verifier, until });
+        Ok(url.to_string())
+    }
+
+    /// Finish an authorization code sign-in with the full address the person's browser
+    /// came back to. Checked before anything is sent: the exact redirect address, a
+    /// `state` that matches an open sign-in (which is then closed, so a code is used once),
+    /// and `iss` (RFC 9207). Then the library exchanges the code with the verifier, the
+    /// refresh token goes into the store and the client starts again.
+    pub async fn complete(&self, came_back_to: &str) -> Result<()> {
+        let name = self.name.clone();
+        let (oauth, redirect) = self.code_client()?;
+        let refused = |why: &str| {
+            Error::Denied(
+                format!("the sign-in answer for urn:secret:{name} was refused: {why}").into(),
+            )
+        };
+        let answer =
+            Url::parse(came_back_to).map_err(|_| refused("it is not an absolute address"))?;
+        let mut bare = answer.clone();
+        bare.set_query(None);
+        bare.set_fragment(None);
+        if bare != redirect {
+            return Err(refused(
+                "it came back to another address than the registered redirect",
+            ));
+        }
+        let params: Vec<(String, String)> = answer
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let one = |key: &str| -> std::result::Result<Option<&str>, Error> {
+            let mut found = params
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str());
+            let first = found.next();
+            if found.next().is_some() {
+                return Err(refused(&format!("it has more than one {key}")));
+            }
+            Ok(first)
+        };
+        let state = one("state")?.ok_or_else(|| refused("it has no state"))?;
+        // Closed now, whatever follows: a state, and so a code, is used once.
+        let entry = self.open().remove(state);
+        let Some(Open::Code { verifier, until }) = entry else {
+            return Err(refused(
+                "it matches no open sign-in (its state is unknown or was used)",
+            ));
+        };
+        if until <= self.env().now() {
+            return Err(expired(&name));
+        }
+        match (one("iss")?, &self.issuer) {
+            (Some(iss), Some(issuer)) if iss != issuer => {
+                return Err(refused(
+                    "its iss names another authorization server (RFC 9207)",
+                ))
+            }
+            (Some(_), None) => {
+                return Err(refused(
+                    "it has an iss, and no issuer is configured to check it against (RFC 9207)",
+                ))
+            }
+            (None, Some(_)) if self.issuer_sent => {
+                return Err(refused("it has no iss, which this server sends (RFC 9207)"))
+            }
+            _ => {}
+        }
+        if let Some(error) = one("error")? {
+            return Err(if error == "access_denied" {
+                declined(&name)
+            } else {
+                refused("the authorization server answered an error")
+            });
+        }
+        let code = one("code")?.ok_or_else(|| refused("it has no code"))?;
+        let client = self.client();
+        let endpoint = client.endpoint();
+        let mut oauth = oauth;
+        if let Some(secret) = self.env().client_secret(&name, client)? {
+            oauth = oauth.set_client_secret(secret);
+        }
+        let http = Wire {
+            transport: self.env().transport.clone(),
+            token_url: client.token_url.clone(),
+            sent: self.env().now(),
+        };
+        let response = oauth
+            .exchange_code(AuthorizationCode::new(code.to_string()))
+            .set_pkce_verifier(verifier)
+            .request_async(&http)
+            .await
+            .map_err(|error| match error {
+                RequestTokenError::ServerResponse(answer)
+                    if *answer.error() == BasicErrorResponseType::InvalidGrant =>
+                {
+                    Error::Denied(
+                        format!(
+                            "the authorization server at {endpoint} did not accept the code for \
+                             urn:secret:{name}: it expired, was used, or does not match; sign in \
+                             again"
+                        )
+                        .into(),
+                    )
+                }
+                RequestTokenError::ServerResponse(_) => Error::Denied(
+                    format!(
+                        "the authorization server at {endpoint} refused the code exchange for \
+                         urn:secret:{name}"
+                    )
+                    .into(),
+                ),
+                RequestTokenError::Request(wire) => wire.into_error(&name, &endpoint),
+                _ => Error::Endpoint(format!(
+                    "the token endpoint {endpoint} answered something that is not a token \
+                     response, so the sign-in for urn:secret:{name} did not finish"
+                )),
+            })?;
+        self.finish(response).await
     }
 
     // -----------------------------------------------------------------------------

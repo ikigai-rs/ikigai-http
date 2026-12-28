@@ -127,6 +127,8 @@ pub struct Server {
     /// Device codes, authorization codes and verifiers this server handed out or saw.
     pub codes: Mutex<Vec<String>>,
     pub device_requests: Mutex<Vec<HttpRequest>>,
+    /// Authorization codes not yet used: code, its S256 challenge and redirect address.
+    granted: Mutex<Vec<(String, String, String)>>,
     api_requests: Mutex<Vec<HttpRequest>>,
     other: Mutex<usize>,
     /// Token requests the transport is carrying now, and the most at one moment.
@@ -166,6 +168,7 @@ impl Server {
             script: Mutex::default(),
             codes: Mutex::default(),
             device_requests: Mutex::default(),
+            granted: Mutex::default(),
             api_requests: Mutex::default(),
             other: Mutex::new(0),
             in_flight: AtomicUsize::new(0),
@@ -337,6 +340,32 @@ impl Server {
                     serde_json::json!({ "error": error, "error_description": echo }).to_string(),
                 )
             }
+            Mode::SignIn
+                if form_value(request, "grant_type").as_deref() == Some("authorization_code") =>
+            {
+                let code = form_value(request, "code").unwrap_or_default();
+                let verifier = form_value(request, "code_verifier").unwrap_or_default();
+                self.codes.lock().unwrap().push(verifier.clone());
+                let redirect = form_value(request, "redirect_uri").unwrap_or_default();
+                let mut granted = self.granted.lock().unwrap();
+                let at = granted.iter().position(|(c, challenge, r)| {
+                    *c == code
+                        && *r == redirect
+                        && ikigai_http::pkce::s256(&verifier).ok().as_ref() == Some(challenge)
+                });
+                match at {
+                    Some(at) => {
+                        granted.remove(at);
+                        drop(granted);
+                        self.issue_refreshable()
+                    }
+                    None => Self::json(
+                        400,
+                        serde_json::json!({ "error": "invalid_grant", "error_description": echo })
+                            .to_string(),
+                    ),
+                }
+            }
             Mode::Rotate { .. } | Mode::NoRotate { .. } | Mode::SignIn => {
                 let expires_in = &match self.mode {
                     Mode::Rotate { expires_in } | Mode::NoRotate { expires_in } => expires_in,
@@ -374,6 +403,35 @@ impl Server {
         self.refresh_live.lock().unwrap().push(next.clone());
         self.refresh_issued.lock().unwrap().push(next.clone());
         self.issue(Some(3600), Some(next), "Bearer")
+    }
+
+    /// The person signs in at the authorization endpoint: answer the address the browser
+    /// comes back to, with a new code, the request's `state`, and `iss` when given.
+    pub fn authorize(&self, address: &str, iss: Option<&str>) -> String {
+        let url = url::Url::parse(address).unwrap();
+        let get = |key: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(get("response_type").as_deref(), Some("code"));
+        assert_eq!(get("code_challenge_method").as_deref(), Some("S256"));
+        let redirect = get("redirect_uri").unwrap();
+        let code = generated("code-");
+        self.codes.lock().unwrap().push(code.clone());
+        self.granted.lock().unwrap().push((
+            code.clone(),
+            get("code_challenge").unwrap(),
+            redirect.clone(),
+        ));
+        let mut back = url::Url::parse(&redirect).unwrap();
+        back.query_pairs_mut()
+            .append_pair("code", &code)
+            .append_pair("state", &get("state").unwrap());
+        if let Some(iss) = iss {
+            back.query_pairs_mut().append_pair("iss", iss);
+        }
+        back.to_string()
     }
 
     /// The device authorization endpoint (RFC 8628 section 3.2): a code good for 60

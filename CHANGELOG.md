@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+Added how a person signs in, so that the first refresh token exists (ledger #5371), behind
+the `oauth` feature:
+
+- `oauth::SignIn::start_device` and `wait`: the device grant (RFC 8628) for terminals. The
+  host shows the address and the code and waits with its own sleep and clock; the library
+  honors `interval` and `slow_down` and stops at the end of the code's life.
+- `oauth::SignIn::authorize` and `complete`: the authorization code grant with PKCE, S256
+  only. `complete` checks the exact redirect address, `state` against an open sign-in (used
+  once) and `iss` (RFC 9207) before the code is exchanged. `authorize_with_verifier` takes a
+  verifier from elsewhere after `pkce::validate_verifier`.
+- Both put the refresh token in the client's store and start a stopped client again. Open
+  sign-ins expire and have a limit (16 by default).
+- `oauth::RefreshTokenStore` gains `store`, a provided method; `MemoryRefreshTokenStore`
+  implements it. The `oauth` feature now turns on `pkce`, and links `chrono` (already in the
+  graph through `oauth2`).
+
 Added an OAuth 2 client behind the `oauth` feature, off by default (ledger #4245): access
 tokens the egress door places, obtained and renewed through the host's transport. The
 protocol is `oauth2` 5.0.0 with default features off.

@@ -15,7 +15,7 @@ categories = ["web-programming::http-client", "wasm"]
 pkce = ["dep:sha2"]
 # The OAuth 2 client (`src/oauth.rs`, ledger #4245): access tokens the egress door
 # places, obtained and renewed through the host's transport. Off by default.
-oauth = ["dep:oauth2", "dep:chrono"]
+oauth = ["dep:oauth2", "dep:chrono", "pkce"]
 
 [dependencies]
 # 0.2.6 supplies stale offers, origin validators, and revalidated answers; 0.2.7

@@ -591,6 +591,53 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
   so a source can fetch a value before handing it over. A host's existing `SecretSource`
   compiles unchanged.
 
+### Signing a person in (ledger #5371)
+
+A refresh token client needs a first refresh token: a person signs in through
+`oauth::SignIn`, built over the same `Arc<TokenSource>` and the client's name. The protocol
+is `oauth2`'s; this crate carries it over your transport, checks the answer and keeps what is
+open. Neither your caller nor an error ever sees a token, a code, a verifier or a device code.
+On success the refresh token is in the client's `RefreshTokenStore` (through its new `store`
+method) and a stopped client has started again.
+
+**A terminal host (the device grant, RFC 8628):**
+
+1. `let sign_in = SignIn::new(tokens.clone(), "billing-api")?.with_device_url("https://auth.example.com/oauth/device")?;`
+   The client must be public (no client secret).
+2. `let started = sign_in.start_device().await?;`
+3. Show the person `started.verification_uri()`, `started.user_code()` and how long it is
+   valid (`started.expires_in()`). `verification_uri_complete()` is the address with the code
+   in it, for a QR code.
+4. `sign_in.wait(&started, |d| your_runtime_sleep(d)).await?;` The library polls at the
+   server's `interval` and slows down on `slow_down`; your sleep does the waiting and your
+   clock ends it when the code expires. Dropping the future abandons the sign-in and changes
+   nothing else.
+5. On `Ok(())` the client is ready. A person who said no answers `Denied`, an expired code
+   `Conflict`; start again.
+
+**A web host (the authorization code grant with PKCE, S256 only):**
+
+1. `let sign_in = SignIn::new(tokens.clone(), "billing-api")?
+   .with_authorization("https://auth.example.com/oauth/authorize", "https://app.example.com/signed-in")?
+   .with_issuer("https://auth.example.com", true);` The redirect is the exact address
+   registered at the server (`https`, or `http` on a loopback address for a native app). Pass
+   `true` when the server's metadata has `authorization_response_iss_parameter_supported`.
+2. `let address = sign_in.authorize()?;` and redirect the person's browser there. The
+   library generates the `state` and the PKCE verifier; the verifier stays inside `SignIn`.
+   A verifier from elsewhere goes through `authorize_with_verifier`, which checks it with
+   `pkce::validate_verifier` first.
+3. When the browser comes back to your redirect address, hand over the whole address it
+   came back to: `sign_in.complete(&full_request_url).await?;` It is refused (`Denied`)
+   before anything is sent when it came back to another address, its `state` is missing or
+   matches no open sign-in, or its `iss` names another server (RFC 9207). A `state` is
+   closed when it is used, so a code is exchanged once.
+4. Show the person a page of your own saying they are signed in, or the sentence of the
+   error. This crate builds no page.
+
+An abandoned sign-in is forgotten after its time (the code's life for the device grant, ten
+minutes by default for the code grant, `with_code_lifetime`), and at most 16 are open at
+once (`with_max_open`); another start answers `Unavailable` until one ends.
+
 ## Conformance
 
 The module **passes
