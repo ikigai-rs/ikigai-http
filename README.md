@@ -489,6 +489,108 @@ assert_eq!(lines.len(), 2);
 assert!(lines[1].ends_with("outcome=ok status=200"));
 ```
 
+## OAuth 2 access tokens through the door (feature `oauth`)
+
+Off by default; turn it on with `features = ["oauth"]` (ledger #4245). An OAuth 2 access
+token is a secret with an expiry: a `TokenSource` obtains it from the token endpoint, keeps it
+until shortly before it expires, and hands it to the egress door as the door's `SecretSource`.
+A caller names it like any other secret (`authorization=urn:secret:billing-api`) and needs the
+same grant to use it (`urn:cap:secret:use:billing-api`); a caller without the grant is refused
+before any token is requested, and no caller ever receives the token.
+
+The protocol is the [`oauth2`](https://crates.io/crates/oauth2) crate's, 5.0 with its default
+features (and so `reqwest`) off. Every token request goes over the host's `HttpTransport` to
+the exact `https` token endpoint the host configured, follows no redirect, and its body and
+answer never reach a log line, an error or the caller.
+
+```rust,ignore
+use ikigai_http::oauth::{Grant, MemoryRefreshTokenStore, TokenClient, TokenSource};
+
+let tokens = TokenSource::new(host_secrets, transport.clone(), rules.clone(), clock)
+    // Client credentials: the client secret `urn:secret:billing-client-secret` goes in the
+    // Basic header, only where an egress rule lets it go (POST to the token endpoint, as
+    // the Basic password of this client id).
+    .with_client("billing-api", TokenClient::new(
+        "https://auth.example.com/oauth/token", "billing-agent", Grant::ClientCredentials)?
+        .with_client_secret("billing-client-secret")
+        .with_scopes(["invoices:read"]))
+    // Refresh token with rotation: the refresh token lives in a store the host provides.
+    .with_client("calendar", TokenClient::new(
+        "https://auth.example.com/oauth/token", "calendar-agent",
+        Grant::RefreshToken { store: refresh_store, name: "calendar-refresh".into() })?);
+let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
+```
+
+- **Grants in this build:** client credentials, and refresh token with rotation. The device
+  grant (RFC 8628) and the authorization code grant with PKCE are not built yet; they have an
+  item of their own. There is no implicit and no password grant (RFC 9700), and there will be
+  none.
+- **The client secret's egress rule.** The client secret is sent only where exactly one rule
+  lets it go: `{"authorization": "basic", "user": "<client id>"}`, `POST`, the token
+  endpoint's host and path. The rule's `user` must hold the client id **in form encoding**,
+  as RFC 6749 section 2.3.1 has it sent: `a b` is `a+b`, `a@b` is `a%40b`. When no rule
+  matches and the form differs from the client id, the refusal names the form. **Never grant a
+  caller the use of a client secret** (`urn:cap:secret:use:<client secret>`): through the door
+  that caller could ask the token endpoint themselves and read the access token in its answer.
+  The rule is for the token source alone.
+- **Renewal.** A token is renewed one minute before its `expires_in` (at most half its
+  lifetime; `TokenClient::with_renew_before`), and one without `expires_in` is kept five
+  minutes (`with_assumed_lifetime`). However many callers ask at once, one request is made.
+  A request, once started, belongs to the client, not to the caller who started it: a caller
+  who hangs up (a timeout, a closed connection) leaves it for the next caller to carry on, so a
+  refresh token the server rotated is still stored. Nothing is spawned. Such a request can be
+  collected hours later, so a token's lifetime, and a `Retry-After`, count from when the
+  request was **sent**, not from when its answer is read: a token already due for renewal when
+  it is collected is not handed out, and that use asks again, once.
+- **A busy token endpoint.** A 429 or any 5xx, whatever its body, answers `Unavailable`:
+  the token endpoint is busy or failing (with the status), try again later. With a
+  `Retry-After`, no use asks again before then, for at most five minutes; each use in between
+  answers the same sentence and sends nothing.
+- **Dropping a held token: `TokenSource::forget(name)`.** The client keeps a token until
+  shortly before it expires. A host calls `forget` when the API answers 401 because the token
+  was revoked, and after a different person signs in (with their refresh token in the store),
+  so the next use asks the token endpoint again. It never touches the refresh token, and does
+  not start a stopped client (`resume` does). The door does not call it by itself on a 401:
+  a caller could then cause token requests at will.
+- **`forget` and `resume` supersede a running request.** A request left by a caller who hung
+  up may still be running when the host calls either. It is marked superseded: it runs to its
+  end, so a refresh token it rotates is stored only while the store still holds the old one,
+  but its token is neither held nor handed out, and its failure (`invalid_grant`, or a
+  `replace` that answers `false` because the store now holds a new sign-in's token) does not
+  stop the client. Every caller waiting for it, and every caller who arrives before it ends,
+  waits for it to end and then asks again; two requests never run at once for one client. A
+  `Retry-After` it brings is still kept. After a new sign-in, a host puts the new refresh token
+  in the store and calls `resume` and `forget`.
+- **Refresh tokens are the host's to keep.** A host provides a `RefreshTokenStore`: `read`, and
+  `replace(name, old, new)`, which replaces the old token with the new one in one step only if
+  it is still the old one. `MemoryRefreshTokenStore` keeps tokens in memory. **Without a
+  durable store, a restart loses the rotated refresh token:** the host loads the old one
+  again, which the server has already seen used, so the server refuses it, the client stops,
+  and a person must sign in again. A durable store's `replace` must be atomic (a
+  compare-and-swap in one transaction).
+- **Only one process may refresh a given refresh token.** Two processes sharing one refresh
+  token can both send it at the same moment; the server sees the second use as a reuse,
+  refuses it, and may revoke the token. `replace` finds out the other process won only after
+  both were sent. Give each process its own sign-in, or let one process alone refresh.
+- **A refresh token no longer accepted stops the client.** When the server answers
+  `invalid_grant`, the sentence says the refresh token "is no longer accepted: it expired, was
+  revoked, or was used twice" (RFC 6749 gives that answer for all three). When another user of
+  the store replaced it meanwhile, the sentence says so. Either way every use answers
+  `Conflict` with a sentence that says a person must sign in again and should revoke the
+  client's tokens if they did not expect this. After a person signs in and the host stores the
+  new refresh token, `TokenSource::resume` starts the client again (and supersedes a request
+  still running with the old one, as above).
+- **A lost answer can still stop the client.** If the connection breaks after the server
+  rotated the refresh token but before its answer arrived, the new refresh token is never
+  seen and the old one is spent: the next refresh is refused, the client stops, and a person
+  signs in again.
+- **Refused:** a token type other than Bearer; a server that requires DPoP (RFC 9449), with a
+  sentence that says so (DPoP is ledger #4247); an egress rule that would put the token in a
+  query parameter (RFC 9700 keeps access tokens out of URLs).
+- **What the door needed:** `SecretSource::obtain`, an async method whose default calls `get`,
+  so a source can fetch a value before handing it over. A host's existing `SecretSource`
+  compiles unchanged.
+
 ## Conformance
 
 The module **passes

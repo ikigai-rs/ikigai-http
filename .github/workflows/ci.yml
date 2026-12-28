@@ -9,7 +9,7 @@ jobs:
   ci:
     uses: ikigai-rs/.github/.github/workflows/rust.yml@main
     with:
-      features: pkce        # off by default, so no other job compiles src/pkce.rs
-      wasm-lib: true        # lints the library on wasm32 with pkce ON
-      wasm-features: pkce
-      wasm-check: true      # compiles it on wasm32 with pkce OFF
+      features: pkce oauth  # off by default, so no other job compiles src/pkce.rs or src/oauth.rs
+      wasm-lib: true        # lints the library on wasm32 with pkce and oauth ON
+      wasm-features: pkce oauth
+      wasm-check: true      # compiles it on wasm32 with both OFF

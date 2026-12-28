@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+Added an OAuth 2 client behind the `oauth` feature, off by default (ledger #4245): access
+tokens the egress door places, obtained and renewed through the host's transport. The
+protocol is `oauth2` 5.0.0 with default features off.
+
+- `oauth::TokenSource` is a `SecretSource`: a name registered with `with_client` is
+  answered with an access token it obtains and keeps until shortly before expiry, renewed
+  once however many callers ask at once; every other name passes to the host's source.
+- `oauth::TokenClient` holds the token endpoint (an exact `https` URL), the client id, the
+  name of the client secret and the scopes. Grants: `Grant::ClientCredentials` and
+  `Grant::RefreshToken` with rotation. No implicit or password grant. The device and
+  authorization code grants are not in this release.
+- A client secret is sent as the Basic password only where exactly one egress rule lets it
+  go to the token endpoint. A token request follows no redirect; its body and answer never
+  reach an error, a log line or a caller.
+- `oauth::RefreshTokenStore` (`read`, and `replace` old with new in one step) is the host's
+  seam for refresh tokens; `oauth::MemoryRefreshTokenStore` keeps them in memory and loses
+  them at a restart. A refused or concurrently replaced refresh token stops the client
+  until `TokenSource::resume`, with a sentence that says a person must sign in again.
+- A DPoP token or a server that requires DPoP is refused with a sentence that says so. A
+  rule that would put an access token in a query parameter is refused.
+- `egress::SecretSource` gains `obtain`, an async method with a default that calls `get`,
+  and the door reads secrets through it; `egress::Unobtained` is its error. Existing
+  `SecretSource` implementations compile unchanged.
+- A token request belongs to the client, not to the caller who started it: a caller who
+  hangs up during a renewal leaves it for the next caller to carry on, so a rotated refresh
+  token is never lost that way and the client is not stopped for it.
+- A token endpoint that answers 429 or a 5xx is said to be busy or failing (`Unavailable`,
+  with the status), whatever its body; with a `Retry-After`, no request is made before then,
+  for at most five minutes.
+- A token's lifetime and a `Retry-After` count from when the token request was sent, not
+  from when a later caller collects its answer; a token already due for renewal when it is
+  collected is not handed out, and that use asks again, once.
+- `TokenSource::forget(name)` drops a held access token, so the next use asks again: a host
+  calls it after the API answers 401 for a revoked token or after another person signs in.
+- `forget` and `resume` mark a running token request as superseded: it runs to its end (a
+  refresh token it rotates is stored only while the store holds the old one), but its token
+  is not used and its failure does not stop the client; every caller waiting for it asks
+  again after it ends, and two requests never run at once for one client. A new sign-in is
+  no longer undone by a request the previous session left running.
+- A refresh token answered with `invalid_grant` "is no longer accepted: it expired, was
+  revoked, or was used twice". A refusal for the client secret's rule names the client id's
+  form encoding when it differs from the client id.
+
 Changed: the egress door refuses headers that change a request's method or address
 (ledger #5345). A rule judges the method, host, port and path, and some servers let a
 header replace the method or the path, so the secret could be used for what the rule does

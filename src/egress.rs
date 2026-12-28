@@ -113,7 +113,7 @@ use crate::Method;
 mod door;
 pub use door::{
     door_id, door_iri, door_space, door_space_with, EgressAudit, Outcome, Secret, SecretSource,
-    UseLine, MIN_SECRET_BYTES, USE_LINE_CLASS, USE_SCOPE_PREFIX,
+    Unobtained, UseLine, MIN_SECRET_BYTES, USE_LINE_CLASS, USE_SCOPE_PREFIX,
 };
 
 /// Reading a rule, a listing or a proposal.
