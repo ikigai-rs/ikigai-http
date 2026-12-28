@@ -336,17 +336,25 @@ impl Seen {
     /// alphabets with and without padding (of the value, and of Basic credentials under
     /// `user` or with the value as the user id). Every percent, JSON and HTML spelling is
     /// caught by [`Seen::assert_clean`] decoding each text first.
+    ///
+    /// Each encoded text is also forbidden by the characters of its base64 that depend
+    /// on it alone, starting 0, 1 or 2 bytes into a base64 group, so base64 of the value
+    /// with other text before or after it is caught too.
     fn forbid(&mut self, value: &str, basic_user: Option<&str>) {
         let mut forms = vec![value.to_string()];
-        let mut b64 = vec![base64::encode(value.as_bytes())];
+        let mut raw = vec![value.to_string()];
         if let Some(user) = basic_user {
-            b64.push(auth::basic(user, value).unwrap().credentials().to_string());
-            b64.push(auth::basic(value, "").unwrap().credentials().to_string());
+            raw.push(format!("{user}:{value}"));
+            raw.push(format!("{value}:"));
         }
-        for standard in b64 {
-            let url = standard.replace('+', "-").replace('/', "_");
-            for form in [standard.clone(), url] {
-                forms.push(form.trim_end_matches('=').to_string());
+        for text in raw {
+            let standard = base64::encode(text.as_bytes());
+            let mut b64 = vec![standard.trim_end_matches('=').to_string(), standard];
+            for lead in 0..3 {
+                b64.push(value_only(text.as_bytes(), lead));
+            }
+            for form in b64 {
+                forms.push(form.replace('+', "-").replace('/', "_"));
                 forms.push(form);
             }
         }
@@ -416,6 +424,15 @@ impl Seen {
         self.details.extend(other.details);
         self.values.extend(other.values);
     }
+}
+
+/// The characters of base64 of `lead` bytes followed by `bytes` that depend on `bytes`
+/// alone: from `ceil(8 * lead / 6)` to `floor(8 * (lead + n) / 6)`.
+fn value_only(bytes: &[u8], lead: usize) -> String {
+    let mut text = vec![0u8; lead];
+    text.extend_from_slice(bytes);
+    let encoded = base64::encode(&text);
+    encoded[(8 * lead).div_ceil(6)..8 * (lead + bytes.len()) / 6].to_string()
 }
 
 /// The detail an error's own endpoint wrote, without core's wrapper.
@@ -1302,10 +1319,53 @@ fn scrubbed_transport_errors(seen: &mut Seen) {
         assert!(text.contains("connection refused"), "{text}");
         assert!(!text.contains('`'), "{text}");
     }
-    let lines = world.audit.lines.lock().unwrap();
-    assert_eq!(
-        lines.last().unwrap().outcome,
-        Outcome::Refused("unavailable")
+    {
+        let lines = world.audit.lines.lock().unwrap();
+        assert_eq!(
+            lines.last().unwrap().outcome,
+            Outcome::Refused("unavailable")
+        );
+    }
+
+    // Rework 2, point 3: a backtick that splits the value. Dropping backticks after the
+    // replacement would join it again, so the text is scrubbed once more.
+    let world = Setup::new()
+        .secret("github-token", &github)
+        .build(Box::new(|request| {
+            let auth = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.trim_start_matches("Bearer ").to_string())
+                .unwrap_or_default();
+            let (a, b) = auth.split_at(auth.len() / 2);
+            Err(format!("refused `{a}`{b}`, connection refused"))
+        }));
+    let error = seen
+        .issue(
+            &world,
+            request(
+                Method::Get,
+                &[
+                    ("url", "https://api.example.com/repos/ikigai-rs/x"),
+                    ("authorization", "urn:secret:github-token"),
+                ],
+            ),
+            &cap,
+        )
+        .map(|_| ())
+        .unwrap_err();
+    // The messages name lengths only: on failure the text holds the value.
+    let text = error.to_string();
+    assert!(
+        text.contains("[redacted urn:secret:github-token]"),
+        "the joined value was not replaced ({} bytes of text)",
+        text.len()
+    );
+    assert!(
+        !text.contains('`'),
+        "a backtick ({} bytes of text)",
+        text.len()
     );
 }
 
@@ -1999,6 +2059,102 @@ fn every_spelling_is_found(seen: &mut Seen) {
     }
 }
 
+/// Rework 2, point 1. Base64 of the value with other text after it (or before it, the
+/// value starting 1 or 2 bytes into a base64 group): the last character of the value's
+/// own encoding also holds bits of what follows, so only the characters that depend on
+/// the value alone can be matched. Values of length 0, 1 and 2 mod 3, four tails, both
+/// alphabets, under `echo: refuse` (header and Basic placement) and `echo: redact`.
+fn base64_with_text_around(seen: &mut Seen) {
+    let cap = everything();
+    let marker = "[redacted urn:secret:whoami-token]";
+    // 37, 38 and 39 bytes: 1, 2 and 0 mod 3.
+    for prefix in ["who+/", "who+/x", "who+/xy"] {
+        let value = generated(prefix);
+        let n = value.len();
+        seen.forbid(&value, Some("triage-bot"));
+        let setup = || {
+            Setup::new()
+                .secret("weather-key", &value)
+                .secret("jira-password", &value)
+                .secret("whoami-token", &value)
+        };
+        let refused = |seen: &mut Seen, body: String, args: &[(&str, &str)]| {
+            let world = setup().build(Box::new(move |_| Ok(ok(body.as_bytes(), &[]))));
+            let error = seen
+                .issue(&world, request(Method::Get, args), &cap)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(matches!(error, Error::Conflict(_)), "{error}");
+            assert!(
+                detail(&error).contains("contains the credential"),
+                "{error}"
+            );
+        };
+        let redacted = |seen: &mut Seen, body: String| {
+            let world = setup().build(Box::new(move |_| Ok(ok(body.as_bytes(), &[]))));
+            let answer = seen
+                .issue(
+                    &world,
+                    request(
+                        Method::Get,
+                        &[
+                            ("url", "https://id.example.com/me"),
+                            ("authorization", "urn:secret:whoami-token"),
+                        ],
+                    ),
+                    &cap,
+                )
+                .unwrap();
+            assert_eq!(
+                answer
+                    .repr_type
+                    .params
+                    .get("egress-redacted")
+                    .map(String::as_str),
+                Some("1")
+            );
+            String::from_utf8(answer.bytes.clone()).unwrap()
+        };
+        for tail in ["}", ":x", "\"}", "\n"] {
+            for lead in ["", "a", "ab"] {
+                let raw = format!("{lead}{value}{tail}");
+                let k = lead.len();
+                for encoded in [base64::encode(&raw), base64::encode_url(&raw)] {
+                    refused(
+                        seen,
+                        encoded.clone(),
+                        &[
+                            ("url", "https://weather.example.com/v2/x"),
+                            ("headers", "X-Api-Key: urn:secret:weather-key"),
+                        ],
+                    );
+                    // Replaced from the first character holding a bit of the value to
+                    // the last, so the partial characters at either end go too.
+                    let from = 8 * k / 6;
+                    let to = (8 * (k + n)).div_ceil(6);
+                    assert_eq!(
+                        redacted(seen, encoded.clone()),
+                        format!("{}{marker}{}", &encoded[..from], &encoded[to..])
+                    );
+                }
+                let basic = base64::encode(format!("triage-bot:{lead}{value}{tail}"));
+                refused(
+                    seen,
+                    basic,
+                    &[
+                        ("url", "https://jira.example.com/rest/x"),
+                        ("authorization", "urn:secret:jira-password"),
+                    ],
+                );
+            }
+        }
+        // An exact standalone encoding is still replaced whole, padding included.
+        let exact = base64::encode(&value);
+        assert_eq!(redacted(seen, format!("<{exact}>")), format!("<{marker}>"));
+        assert_eq!(redacted(seen, format!("{exact}\n")), format!("{marker}\n"));
+    }
+}
+
 /// Rework 5. An answer whose Content-Length differs from the bytes collected is
 /// withheld, except for HEAD.
 fn a_body_cut_short_is_withheld(seen: &mut Seen) {
@@ -2333,7 +2489,7 @@ fn test_02_refused_for_another_endpoint() {
     run(refused_for_another_endpoint);
 }
 
-const EVERY_OTHER: [fn(&mut Seen); 20] = [
+const EVERY_OTHER: [fn(&mut Seen); 21] = [
     substituted_for_an_allowed_endpoint,
     refused_for_another_endpoint,
     no_use_grant_is_denied,
@@ -2354,6 +2510,7 @@ const EVERY_OTHER: [fn(&mut Seen); 20] = [
     error_lines_carry_the_status,
     query_bytes_are_kept,
     control_characters_are_refused,
+    base64_with_text_around,
 ];
 
 /// Test 3 runs over the answers of all the others: every answer's bytes and type
@@ -2511,6 +2668,11 @@ fn rework_08_query_bytes_are_kept() {
 #[test]
 fn rework_09_control_characters_are_refused() {
     run(control_characters_are_refused);
+}
+
+#[test]
+fn rework2_01_base64_with_text_around_is_found() {
+    run(base64_with_text_around);
 }
 
 /// ACCESSIBILITY.md: every refusal the door writes is a sentence without backticks.
