@@ -28,6 +28,11 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   `unsupported-unit`) that echoes no input.
 - **Existence answers**: HEAD returns the plain-text word `true` or `false` for presence
   (`src/lib.rs`); a 304 without a conditional revalidation returns empty metadata instead.
+- **Message signature refusals** (`src/signatures.rs`, feature `http-signatures`, ledger
+  #4249): one sentence each that names what was wrong ("the message signature does not cover
+  content-digest, which it must", "no trusted key has the keyid k1", "the message signature
+  says its algorithm is ed25519, but the key its keyid names is ecdsa-p256-sha256"). They echo
+  a `keyid` or a component name, never a signature or a key.
 - **Egress rule refusals and answers** (`src/egress.rs`, ledger #5305): a rule text refused
   with a sentence naming the field (`RuleError`, as `InvalidArgument`); a version `Conflict`
   naming the rule's id and both versions ("the egress rule github-api-read is at version 2,

@@ -315,6 +315,8 @@ pub mod egress;
 pub mod pkce;
 pub mod precondition;
 pub mod range;
+#[cfg(feature = "http-signatures")]
+pub mod signatures;
 pub mod status;
 pub use body::{HttpBody, DEFAULT_MAX_RESPONSE_BYTES};
 
