@@ -28,6 +28,7 @@ use ikigai_http::{base64, HttpRequest, HttpResponse, HttpTransport};
 pub const TOKEN_URL: &str = "https://auth.example.com/oauth/token";
 pub const CLIENT_ID: &str = "billing-agent";
 pub const API_URL: &str = "https://api.example.com/invoices";
+pub const DEVICE_URL: &str = "https://auth.example.com/oauth/device";
 
 pub fn generated(prefix: &str) -> String {
     let mut text = String::from(prefix);
@@ -91,6 +92,11 @@ pub enum Mode {
     /// An error response with this status and code; its description echoes every value
     /// the server knows, so a test can see that none reaches an error.
     Fail(u16, &'static str),
+    /// A server for sign-ins: the device authorization endpoint, and a token endpoint
+    /// whose device grant answers from the script, one step per poll (`pending`,
+    /// `slow_down`, `access_denied`, `expired_token`, `issue`; `pending` once it runs out).
+    /// Refresh tokens it issues rotate as in `Rotate`.
+    SignIn,
     /// HTTP 307 to another host.
     Redirect,
     /// HTTP 200 that is not JSON.
@@ -116,6 +122,11 @@ pub struct Server {
     /// Refresh tokens the server accepts once.
     refresh_live: Mutex<Vec<String>>,
     token_requests: Mutex<Vec<HttpRequest>>,
+    /// The device grant's answers, one per poll.
+    pub script: Mutex<std::collections::VecDeque<&'static str>>,
+    /// Device codes, authorization codes and verifiers this server handed out or saw.
+    pub codes: Mutex<Vec<String>>,
+    pub device_requests: Mutex<Vec<HttpRequest>>,
     api_requests: Mutex<Vec<HttpRequest>>,
     other: Mutex<usize>,
     /// Token requests the transport is carrying now, and the most at one moment.
@@ -152,6 +163,9 @@ impl Server {
             refresh_issued: Mutex::default(),
             refresh_live: Mutex::default(),
             token_requests: Mutex::default(),
+            script: Mutex::default(),
+            codes: Mutex::default(),
+            device_requests: Mutex::default(),
             api_requests: Mutex::default(),
             other: Mutex::new(0),
             in_flight: AtomicUsize::new(0),
@@ -175,6 +189,12 @@ impl Server {
     }
     pub fn garbage() -> Self {
         Self::with_mode(Mode::Garbage)
+    }
+    /// A sign-in server whose device grant answers `script`.
+    pub fn signing_in(script: &[&'static str]) -> Self {
+        let server = Self::with_mode(Mode::SignIn);
+        server.script.lock().unwrap().extend(script.iter().copied());
+        server
     }
     pub fn rotating(expires_in: u64) -> Self {
         Self::with_mode(Mode::Rotate { expires_in })
@@ -233,6 +253,7 @@ impl Server {
         let mut all = self.issued();
         all.extend(self.refresh_issued());
         all.push(self.client_secret.lock().unwrap().clone());
+        all.extend(self.codes.lock().unwrap().iter().cloned());
         all
     }
 
@@ -295,7 +316,32 @@ impl Server {
                 headers: vec![("Content-Type".into(), "text/html".into())],
                 body: format!("<p>{echo}</p>").into_bytes().into(),
             },
-            Mode::Rotate { expires_in } | Mode::NoRotate { expires_in } => {
+            Mode::SignIn
+                if form_value(request, "grant_type").as_deref()
+                    == Some("urn:ietf:params:oauth:grant-type:device_code") =>
+            {
+                let known = form_value(request, "device_code")
+                    .is_some_and(|code| self.codes.lock().unwrap().contains(&code));
+                let step = if known {
+                    self.script.lock().unwrap().pop_front().unwrap_or("pending")
+                } else {
+                    "invalid_grant"
+                };
+                let error = match step {
+                    "issue" => return Ok(self.issue_refreshable()),
+                    "pending" => "authorization_pending",
+                    other => other,
+                };
+                Self::json(
+                    400,
+                    serde_json::json!({ "error": error, "error_description": echo }).to_string(),
+                )
+            }
+            Mode::Rotate { .. } | Mode::NoRotate { .. } | Mode::SignIn => {
+                let expires_in = &match self.mode {
+                    Mode::Rotate { expires_in } | Mode::NoRotate { expires_in } => expires_in,
+                    _ => 3600,
+                };
                 let presented = form_value(request, "refresh_token").unwrap_or_default();
                 let mut live = self.refresh_live.lock().unwrap();
                 let Some(at) = live.iter().position(|t| *t == presented) else {
@@ -305,7 +351,7 @@ impl Server {
                             .to_string(),
                     ));
                 };
-                if matches!(self.mode, Mode::Rotate { .. }) {
+                if matches!(self.mode, Mode::Rotate { .. } | Mode::SignIn) {
                     live.remove(at);
                     let next = generated("refresh-");
                     live.push(next.clone());
@@ -318,6 +364,34 @@ impl Server {
                 }
             }
         })
+    }
+}
+
+impl Server {
+    /// An access token with a new refresh token the server accepts once.
+    fn issue_refreshable(&self) -> HttpResponse {
+        let next = generated("refresh-");
+        self.refresh_live.lock().unwrap().push(next.clone());
+        self.refresh_issued.lock().unwrap().push(next.clone());
+        self.issue(Some(3600), Some(next), "Bearer")
+    }
+
+    /// The device authorization endpoint (RFC 8628 section 3.2): a code good for 60
+    /// seconds, polled every 5.
+    fn device_answer(&self) -> HttpResponse {
+        let device_code = generated("device-");
+        self.codes.lock().unwrap().push(device_code.clone());
+        Self::json(
+            200,
+            serde_json::json!({
+                "device_code": device_code,
+                "user_code": "WDJB-MJHT",
+                "verification_uri": "https://auth.example.com/device",
+                "expires_in": 60,
+                "interval": 5,
+            })
+            .to_string(),
+        )
     }
 }
 
@@ -352,6 +426,11 @@ impl HttpTransport for Server {
                 YieldOnce(false).await;
             }
             return answer;
+        }
+        if request.url == DEVICE_URL {
+            let answer = self.device_answer();
+            self.device_requests.lock().unwrap().push(request);
+            return Ok(answer);
         }
         if request.url.starts_with(API_URL) {
             self.api_requests.lock().unwrap().push(request);
