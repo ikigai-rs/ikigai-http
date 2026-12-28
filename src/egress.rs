@@ -231,7 +231,8 @@ pub enum Echo {
 /// `writer`, `approver`, `approval`) are on [`StoredRule`], never here.
 ///
 /// A `Rule` only comes from [`Rule::from_json`] (or [`StoredRule::from_json`]), so
-/// every rule has passed its checks: its fields are private and read by method. A rule
+/// every rule has passed its checks (a stored one, all but the write-time check on
+/// override headers that [`Rule::from_json`] describes): its fields are private and read by method. A rule
 /// cannot be built by hand, with a host glob or an empty path that would slip past
 /// them:
 ///
@@ -571,9 +572,29 @@ impl Rule {
     /// Parse and check a rule's JSON text, as a caller writes it. Refused: unknown
     /// fields, the fields the store records (`version`, `writer`, `approver`,
     /// `approval`), `budget` (reserved for a later version), a host glob or a host that
-    /// does not parse, an empty method set, a window that ends before it starts.
+    /// does not parse, an empty method set, a window that ends before it starts, and a
+    /// header placement in a header that can change the request's method or address
+    /// (`X-HTTP-Method-Override` and the others the door refuses).
+    ///
+    /// That last check is made only here, when a rule is written: a rule stored before it
+    /// still reads back through [`StoredRule::from_json`], and the door refuses each use
+    /// of it with a sentence that says to rewrite the rule.
     pub fn from_json(text: &[u8]) -> std::result::Result<Rule, RuleError> {
-        Rule::from_object(&json_object(text, MAX_RULE_BYTES)?)
+        let rule = Rule::from_object(&json_object(text, MAX_RULE_BYTES)?)?;
+        if let Placement::Header(name) = &rule.placement {
+            if let Some((listed, changes)) = door::override_header(name) {
+                return Err(RuleError::new(
+                    "placement",
+                    format!(
+                        "a secret cannot be placed in the {listed} header, because some \
+                         servers obey it as the request's {}, which the rule does not judge; \
+                         place the secret in another header",
+                        changes.word()
+                    ),
+                ));
+            }
+        }
+        Ok(rule)
     }
 
     fn from_object(object: &Map<String, Value>) -> std::result::Result<Rule, RuleError> {

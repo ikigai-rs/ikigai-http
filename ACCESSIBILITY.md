@@ -52,7 +52,11 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   rework added refusals in the same form: a range request ("the egress door does not send a
   range request, because each part of an answer could carry part of the credential past the
   scan"), a URL with a user name or password, a control character ("the headers argument
-  holds a control character, which a header cannot carry"), an answer that is part of a
+  holds a control character, which a header cannot carry"), a header that can change the
+  method or the address ("the X-HTTP-Method-Override header can make a server act on
+  another method than the one an egress rule judges, so nothing was sent; send the real
+  method instead, under an egress rule that allows it", ledger #5345, never repeating the
+  header's value), an answer that is part of a
   representation, one whose Content-Length does not match the bytes that arrived, one that
   cannot be redacted exactly, a secret the store does not hold ("an egress rule covers this
   use, but the secret store holds no urn:secret:NAME, so nothing was sent"), and an origin's

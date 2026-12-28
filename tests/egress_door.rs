@@ -2469,6 +2469,155 @@ fn control_characters_are_refused(seen: &mut Seen) {
     assert_eq!(sent(&world), 0);
 }
 
+/// Ledger #5345. The five header names some servers obey in place of the request's
+/// method or path, as the door's list spells them.
+const OVERRIDES: [&str; 5] = [
+    "X-HTTP-Method-Override",
+    "X-HTTP-Method",
+    "X-Method-Override",
+    "X-Original-URL",
+    "X-Rewrite-URL",
+];
+
+/// `name` in alternating case: `x-HtTp-...`.
+fn mixed_case(name: &str) -> String {
+    name.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+/// Ledger #5345. A caller's header that can change the method or the address is
+/// refused, in any case and with `_` for `-`, before any rule or secret is read and
+/// before anything is sent; the refusal names the header and never its value.
+fn override_headers_are_refused(seen: &mut Seen) {
+    let github = generated("ghp_");
+    let weather = generated("wx_");
+    seen.forbid(&github, None);
+    seen.forbid(&weather, None);
+    let cap = everything();
+    for listed in OVERRIDES {
+        let spellings = [
+            listed.to_string(),
+            mixed_case(listed),
+            listed.replace('-', "_"),
+            mixed_case(&listed.replace('-', "_")),
+        ];
+        for spelled in spellings {
+            // What the header would ask for; never repeated in a refusal.
+            let value = if listed.contains("URL") {
+                generated("/admin/")
+            } else {
+                generated("DELETE")
+            };
+            for (url, placement) in [
+                (
+                    "https://api.example.com/repos/ikigai-rs/x",
+                    ("authorization", "urn:secret:github-token".to_string()),
+                ),
+                (
+                    "https://weather.example.com/v2/today",
+                    ("headers", "X-Api-Key: urn:secret:weather-key".to_string()),
+                ),
+            ] {
+                let world = Setup::new()
+                    .secret("github-token", &github)
+                    .secret("weather-key", &weather)
+                    .build(always_ok());
+                // The override before and after the reference's line, beside another.
+                let headers = if placement.0 == "headers" {
+                    format!("X-Trace: 1\n{spelled}: {value}\n{}", placement.1)
+                } else {
+                    format!("X-Trace: 1\n{spelled}: {value}")
+                };
+                let mut args = vec![("url", url), ("headers", headers.as_str())];
+                if placement.0 == "authorization" {
+                    args.push(("authorization", placement.1.as_str()));
+                }
+                let error = seen
+                    .issue(&world, request(Method::Get, &args), &cap)
+                    .map(|_| ())
+                    .unwrap_err();
+                let text = detail(&error);
+                match &error {
+                    Error::InvalidArgument { name, .. } => assert_eq!(name, "headers"),
+                    other => panic!("{spelled}: {other}"),
+                }
+                assert!(text.contains(listed), "{spelled}: {text}");
+                assert!(text.contains("nothing was sent"), "{text}");
+                assert!(
+                    text.contains("under an egress rule that allows it"),
+                    "{text}"
+                );
+                let what = if listed.contains("URL") {
+                    "send the real address"
+                } else {
+                    "send the real method"
+                };
+                assert!(text.contains(what), "{text}");
+                assert!(!text.contains(&value), "the refusal repeats the value");
+                assert!(!error.to_string().contains(&value));
+                assert!(!format!("{error:?}").contains(&value));
+                assert_eq!(sent(&world), 0, "{spelled}: nothing is sent");
+                assert_eq!(
+                    world.secrets.fetched.load(Ordering::SeqCst),
+                    0,
+                    "{spelled}: the secret source is never asked"
+                );
+                assert_eq!(world.store.reads.load(Ordering::SeqCst), 0);
+                assert!(world.audit.lines.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+/// Ledger #5345. A name like one on the list, but not on it, is sent as before.
+fn similar_names_pass(seen: &mut Seen) {
+    let github = generated("ghp_");
+    seen.forbid(&github, None);
+    let world = Setup::new()
+        .secret("github-token", &github)
+        .build(always_ok());
+    let similar = [
+        "X-HTTP-Method-Override-Reason",
+        "X-HTTP-Methods",
+        "X-Method",
+        "X-Original-URI",
+        "X-Rewrite-URLs",
+        "X-Original",
+    ];
+    let headers: Vec<String> = similar
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name}: v{i}"))
+        .collect();
+    let headers = headers.join("\n");
+    seen.issue(
+        &world,
+        request(
+            Method::Get,
+            &[
+                ("url", "https://api.example.com/repos/ikigai-rs/x"),
+                ("authorization", "urn:secret:github-token"),
+                ("headers", headers.as_str()),
+            ],
+        ),
+        &everything(),
+    )
+    .unwrap();
+    let wire = world.wire.sent.lock().unwrap();
+    assert_eq!(wire.len(), 1);
+    for (i, name) in similar.iter().enumerate() {
+        assert_eq!(header(&wire[0], name), vec![format!("v{i}").as_str()]);
+    }
+}
+
 fn run(body: fn(&mut Seen)) {
     let mut seen = Seen::default();
     body(&mut seen);
@@ -2489,7 +2638,7 @@ fn test_02_refused_for_another_endpoint() {
     run(refused_for_another_endpoint);
 }
 
-const EVERY_OTHER: [fn(&mut Seen); 21] = [
+const EVERY_OTHER: [fn(&mut Seen); 23] = [
     substituted_for_an_allowed_endpoint,
     refused_for_another_endpoint,
     no_use_grant_is_denied,
@@ -2511,6 +2660,8 @@ const EVERY_OTHER: [fn(&mut Seen); 21] = [
     query_bytes_are_kept,
     control_characters_are_refused,
     base64_with_text_around,
+    override_headers_are_refused,
+    similar_names_pass,
 ];
 
 /// Test 3 runs over the answers of all the others: every answer's bytes and type
@@ -2673,6 +2824,150 @@ fn rework_09_control_characters_are_refused() {
 #[test]
 fn rework2_01_base64_with_text_around_is_found() {
     run(base64_with_text_around);
+}
+
+#[test]
+fn override_01_headers_that_change_the_method_or_address_are_refused() {
+    run(override_headers_are_refused);
+}
+
+#[test]
+fn override_02_similar_names_are_sent() {
+    run(similar_names_pass);
+}
+
+/// Ledger #5345: the plain `urn:http:get` endpoint does not change; it sends all five.
+#[test]
+fn override_03_the_plain_endpoint_sends_all_five() {
+    let wire = Arc::new(Wire {
+        sent: Mutex::new(Vec::new()),
+        respond: always_ok(),
+    });
+    let kernel = Kernel::new(Arc::new(ikigai_http::space(wire.clone())));
+    let headers: Vec<String> = OVERRIDES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name}: v{i}"))
+        .collect();
+    let headers = headers.join("\n");
+    let mut plain = Request::new(Verb::Source, Iri::parse(Method::Get.iri()).unwrap());
+    for (name, value) in [
+        ("url", "https://api.example.com/repos/ikigai-rs/x"),
+        ("headers", headers.as_str()),
+    ] {
+        plain = plain.with_arg(name, ArgRef::Inline(value.as_bytes().to_vec()));
+    }
+    let cap = Capability::scoped(["urn:cap:net:api.example.com".to_string()]);
+    block_on(kernel.issue(plain, &cap)).unwrap();
+    let sent = wire.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    for (i, name) in OVERRIDES.iter().enumerate() {
+        assert_eq!(header(&sent[0], name), vec![format!("v{i}").as_str()]);
+    }
+}
+
+/// A rule text placing `urn:secret:weather-key` in the header `name`.
+fn override_rule(name: &str) -> String {
+    format!(
+        r#"{{"id":"weather-override","secret":"urn:secret:weather-key",
+        "placement":{{"header":"{name}"}},"host":"weather.example.com",
+        "methods":["GET"],"path":"/v2"}}"#
+    )
+}
+
+/// Ledger #5345: a rule that places a secret in one of the five is refused when written,
+/// as a rule text and through the rule endpoint.
+#[test]
+fn override_04_a_rule_placing_a_secret_in_one_is_refused_when_written() {
+    let writer = Capability::scoped([
+        "urn:cap:egress:rule:read",
+        "urn:cap:egress:rule:write",
+        "urn:cap:egress:rule:approve",
+        "urn:cap:kernel:cut",
+    ])
+    .with_principal("urn:example:alice")
+    .unwrap();
+    for listed in OVERRIDES {
+        for spelled in [
+            listed.to_string(),
+            mixed_case(listed),
+            listed.replace('-', "_"),
+        ] {
+            let text = override_rule(&spelled);
+            let error = Rule::from_json(text.as_bytes()).unwrap_err();
+            assert_eq!(error.field(), "placement", "{spelled}");
+            assert!(error.to_string().contains(listed), "{error}");
+            assert!(error.to_string().contains("another header"), "{error}");
+
+            let store = Arc::new(MemoryRuleStore::new());
+            let kernel = Kernel::new(Arc::new(rule_space(store.clone(), Review::SingleOperator)));
+            let write = Request::new(
+                Verb::Sink,
+                Iri::parse("urn:http:egress:rule:id:weather-override").unwrap(),
+            )
+            .with_arg("content", ArgRef::Inline(text.into_bytes()));
+            let error = block_on(kernel.issue(write, &writer))
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidArgument { name, .. } if name == "content"),
+                "{error}"
+            );
+            assert!(store.all().unwrap().is_empty(), "nothing was stored");
+        }
+    }
+    // A similar name is still a header placement.
+    Rule::from_json(override_rule("X-HTTP-Method-Override-Reason").as_bytes()).unwrap();
+}
+
+/// Ledger #5345: a rule stored before the check reads back, and the door refuses each use
+/// of it with a sentence that says why, before the secret is asked for or anything sent.
+#[test]
+fn override_05_a_stored_rule_placing_a_secret_in_one_is_refused_at_use() {
+    let weather = generated("wx_");
+    for listed in OVERRIDES {
+        let mut stored: serde_json::Value = serde_json::from_str(&override_rule(listed)).unwrap();
+        let object = stored.as_object_mut().unwrap();
+        object.insert("version".into(), 1.into());
+        object.insert("writer".into(), "urn:example:alice".into());
+        object.insert("approval".into(), "single-operator".into());
+        let stored = StoredRule::from_json(stored.to_string().as_bytes()).unwrap();
+        let mut setup = Setup::new().secret("weather-key", &weather);
+        setup.rules = vec![];
+        let world = setup.build(always_ok());
+        world
+            .store
+            .put(
+                stored.rule,
+                None,
+                "urn:example:alice",
+                Approval::SingleOperator,
+            )
+            .unwrap()
+            .unwrap();
+        let headers = format!("{listed}: urn:secret:weather-key");
+        let error = block_on(world.kernel.issue(
+            request(
+                Method::Get,
+                &[
+                    ("url", "https://weather.example.com/v2/today"),
+                    ("headers", headers.as_str()),
+                ],
+            ),
+            &everything(),
+        ))
+        .map(|_| ())
+        .unwrap_err();
+        let text = detail(&error);
+        assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
+        assert!(text.contains(listed), "{text}");
+        assert!(text.contains("rewrite any such rule"), "{text}");
+        assert!(text.contains("nothing was sent"), "{text}");
+        assert!(!text.contains('`'), "{text}");
+        assert!(!text.contains(&weather));
+        assert_eq!(sent(&world), 0);
+        assert_eq!(world.secrets.fetched.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// ACCESSIBILITY.md: every refusal the door writes is a sentence without backticks.
