@@ -92,15 +92,27 @@ The first review of PR 64 (2026-12-27) added these; each has a test in
     control escapes, `\uXXXX` in either case, surrogate pairs); `\xNN` in either case, for a
     byte (C) or a character up to U+00FF (Python, JavaScript), and `\u{...}` (Rust,
     JavaScript, Swift), any number of leading zeros; an HTML character reference: decimal or
-    hex in either case with any number of leading zeros, with or without the semicolon, or
-    one of HTML's named references to an ASCII character (`&amp;`, `&AMP;`, `&commat;`,
+    hex in either case with any number of leading zeros, with or without the semicolon
+    (without it, also when more digits follow: the reference then ends after the first
+    digits whose value is the character, so `&#x2d4f` is `-` and `4f`), or one of HTML's named references to an ASCII character (`&amp;`, `&AMP;`, `&commat;`,
     `&bsol;`, `&excl;`, `&dollar;`, `&lpar;`, `&Hat;`, `&grave;`, `&verbar;`, and the rest of
     that list, plus `&nbsp;`), case-sensitive as HTML reads them, the legacy `&amp`, `&AMP`,
     `&lt`, `&LT`, `&gt`, `&GT`, `&quot`, `&QUOT` and `&nbsp` without the semicolon too
-    (ledger #5347). The scan finds the places a spelling can start (with `memchr` when there
-    are at most three such bytes) and tries there only the needles that can start with that
-    byte. It reads an answer in pieces of about 131,072 character steps and yields to the
-    executor between them, so a scan holds its thread for a few milliseconds at a time.
+    (ledger #5347). The scan finds the places a spelling can start with a table of the bytes
+    one can start with (a needle's first byte, `%`, `\`, `&` and `+`), and tries there only
+    the needles that can start with that byte. A numeric reference or `\u{...}` is read once
+    per place and each character compared with its value; a run of leading zeros is read
+    once per scan, however many places read past it. It reads an answer in pieces of about
+    131,072 steps (a character tried at a place, a byte of digits read, or 16 bytes passed
+    over) and yields to the executor between them; a piece can stop inside a long run of
+    zeros, and the next reads on from there. The longest a scan held its thread between
+    yields, on every body `scan_timing` reads (8 MiB each, an i7-11800H, release build), is
+    8 ms. A caller who leaves while the scan yields (its future dropped) leaves the
+    `sending` line without a final one. That is still true to the audit: the `sending` line
+    is written before the value is fetched and records that it was sent, which it was; the
+    answer the scan had not finished reaches no one; and a reservation without a close
+    already means a use whose outcome was not recorded, as after a crash, or after a caller
+    who left while the request was in flight, which was possible before.
     The same matcher scrubs every error, so a refused redirect whose path spells the value
     partly percent-encoded is scrubbed too. Error text has its backticks dropped after the
     replacement and is scrubbed once more, so a value a backtick had split is replaced too.

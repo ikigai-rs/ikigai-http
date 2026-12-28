@@ -876,9 +876,6 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
 struct Needles {
     all: Vec<Needle>,
     by_byte: Vec<Vec<usize>>,
-    /// The bytes with a non-empty `by_byte` list, when there are at most three, for
-    /// `memchr` to find; otherwise the scan reads `by_byte` at every position.
-    few: Option<Vec<u8>>,
 }
 
 /// One text the door looks for. A run of base64 characters that depend on the value
@@ -911,17 +908,212 @@ struct Inexact;
 const BASE64_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_";
 
 /// How much matching one piece of an answer's scan does before it yields: about this
-/// many character steps (one character of a needle tried at one place). A step costs
-/// tens of nanoseconds, so a piece holds its thread for a few milliseconds.
+/// many steps. A step is one character of a needle tried at one place (tens of
+/// nanoseconds), one byte of digits read, or [`BYTES_PER_STEP`] bytes passed over, so a
+/// piece holds its thread for a few milliseconds at most.
 const STEPS_PER_PIECE: usize = 1 << 17;
 
 /// What one scan reuses from place to place, so matching allocates nothing, and how
-/// much work it has done.
+/// much work it has done. One scratch serves one haystack.
 #[derive(Default)]
 struct Scratch {
     now: Vec<usize>,
     next: Vec<usize>,
+    read: Reader,
+}
+
+/// The bytes passed over in search of a place where a spelling can start cost one step
+/// per this many.
+const BYTES_PER_STEP: usize = 16;
+
+/// A long run of zeros is read in steps of at least this many bytes, so a piece that
+/// stops inside the run still makes progress.
+const LEAST_RUN_READ: usize = 4096;
+
+/// A run of zeros at least this long is remembered, so it is read once per scan.
+const REMEMBERED_RUN: usize = 64;
+
+/// How a scan reads the haystack: the steps it has done in this piece (a character tried
+/// at a place, or a byte of digits read), the reference at the place read last, and the
+/// long runs of zeros read so far. A place's numeric reference or `\u{...}` is read once,
+/// and each character is compared with its value; a run of leading zeros is read once
+/// per scan however many places read past it.
+struct Reader {
     steps: usize,
+    /// When `steps` reaches it, a run of zeros stops being read (after at least
+    /// [`LEAST_RUN_READ`] bytes) and `interrupted` is set.
+    budget: usize,
+    /// A run stopped before its end: what the place found is incomplete, so the piece
+    /// ends and the next one tries the place again, carrying on where the run stopped.
+    interrupted: bool,
+    last: Option<Reference>,
+    /// `start -> end` for runs of `0` bytes read so far, each at least
+    /// [`REMEMBERED_RUN`] long.
+    zeros: std::collections::BTreeMap<usize, usize>,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Reader {
+            steps: 0,
+            budget: usize::MAX,
+            interrupted: false,
+            last: None,
+            zeros: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// The kind of reference that starts at a place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `&#` and decimal digits.
+    Decimal,
+    /// `&#x` or `&#X` and hex digits.
+    Hex,
+    /// `\u{`, hex digits and `}`.
+    Braced,
+}
+
+/// A numeric reference or `\u{...}` read at `at`, or the absence of one (`form` is
+/// `None`).
+#[derive(Clone, Copy)]
+struct Reference {
+    at: usize,
+    form: Option<Form>,
+    /// Where the first digit other than a zero is, or the end when all are zeros.
+    significant: usize,
+    /// Where the digits end. When there are more than 8 significant digits, where the
+    /// reading stopped, before the end.
+    end: usize,
+    /// The digits' value; `u32::MAX`, which no character has, beyond 8 significant
+    /// digits.
+    value: u32,
+}
+
+impl Reference {
+    fn radix(&self) -> u32 {
+        if self.form == Some(Form::Decimal) {
+            10
+        } else {
+            16
+        }
+    }
+
+    /// For an HTML reference without its semicolon whose digits run on: where the first
+    /// digits whose value is `code` end, when that is before the end of the digits
+    /// (`&#x2d4f` is `-` followed by `4f`). Not for U+0000, whose leading zeros are
+    /// taken whole.
+    fn prefix(&self, haystack: &[u8], code: u32) -> Option<usize> {
+        if code == 0 {
+            return None;
+        }
+        let radix = self.radix();
+        let mut width = 0;
+        let mut rest = code;
+        while rest > 0 {
+            rest /= radix;
+            width += 1;
+        }
+        let end = self.significant + width;
+        if end >= self.end {
+            return None;
+        }
+        let value = haystack[self.significant..end]
+            .iter()
+            .try_fold(0u32, |v, &b| {
+                Some(v * radix + char::from(b).to_digit(radix)?)
+            })?;
+        (value == code).then_some(end)
+    }
+}
+
+impl Reader {
+    /// The numeric reference or `\u{...}` at `at`, read once per place.
+    fn reference(&mut self, haystack: &[u8], at: usize) -> Option<Reference> {
+        if let Some(last) = self.last.filter(|r| r.at == at) {
+            return last.form.map(|_| last);
+        }
+        let none = Reference {
+            at,
+            form: None,
+            significant: at,
+            end: at,
+            value: u32::MAX,
+        };
+        let (form, digits) = match haystack.get(at..haystack.len().min(at + 3)) {
+            Some([b'&', b'#', b'x' | b'X']) => (Form::Hex, at + 3),
+            Some([b'&', b'#', ..]) => (Form::Decimal, at + 2),
+            Some([b'\\', b'u', b'{']) => (Form::Braced, at + 3),
+            _ => {
+                self.last = Some(none);
+                return None;
+            }
+        };
+        let significant = self.zeros_end(haystack, digits);
+        let radix = if form == Form::Decimal { 10 } else { 16 };
+        let mut value: u32 = 0;
+        let mut end = significant;
+        while let Some(digit) = haystack
+            .get(end)
+            .and_then(|&b| char::from(b).to_digit(radix))
+        {
+            if end - significant == 8 {
+                value = u32::MAX;
+                break;
+            }
+            value = value * radix + digit;
+            end += 1;
+        }
+        self.steps = self.steps.saturating_add(end - significant);
+        let found = Reference {
+            form: (end > digits).then_some(form),
+            significant,
+            end,
+            value,
+            ..none
+        };
+        if !self.interrupted {
+            // A reading a stopped run cut short is not kept.
+            self.last = Some(found);
+        }
+        found.form.map(|_| found)
+    }
+
+    /// Where the run of `0` bytes from `from` ends. A long run is remembered, so it is
+    /// read once per scan; once `budget` steps are done, the reading stops after at
+    /// least [`LEAST_RUN_READ`] bytes, sets `interrupted`, and the next try carries on
+    /// from there.
+    fn zeros_end(&mut self, haystack: &[u8], from: usize) -> usize {
+        let (start, mut at) = match self.zeros.range(..=from).next_back() {
+            Some((&start, &end)) if end > from => (start, end),
+            _ => (from, from),
+        };
+        let limit = if self.interrupted {
+            0
+        } else {
+            self.budget.saturating_sub(self.steps).max(LEAST_RUN_READ)
+        };
+        let rest = haystack.get(at..).unwrap_or_default();
+        let rest = &rest[..rest.len().min(limit)];
+        let mut read = 0;
+        for chunk in rest.as_chunks::<16>().0 {
+            if chunk != b"0000000000000000" {
+                break;
+            }
+            read += 16;
+        }
+        read += rest[read..].iter().take_while(|&&b| b == b'0').count();
+        self.steps = self.steps.saturating_add(read);
+        at += read;
+        if read == rest.len() && haystack.get(at) == Some(&b'0') {
+            self.interrupted = true;
+        }
+        if at - start >= REMEMBERED_RUN {
+            self.zeros.insert(start, at);
+        }
+        at
+    }
 }
 
 /// A future that is pending once, after waking its task, so the executor runs other
@@ -1010,16 +1202,12 @@ impl Needles {
         for (i, needle) in all.iter().enumerate() {
             let first = needle.text.as_bytes()[0];
             for byte in 0..=255u8 {
-                if byte == first || (!all.is_empty() && b"%\\&+".contains(&byte)) {
+                if byte == first || b"%\\&+".contains(&byte) {
                     by_byte[usize::from(byte)].push(i);
                 }
             }
         }
-        let starts: Vec<u8> = (0..=255u8)
-            .filter(|&b| !by_byte[usize::from(b)].is_empty())
-            .collect();
-        let few = (starts.len() <= 3).then_some(starts);
-        Needles { all, by_byte, few }
+        Needles { all, by_byte }
     }
 
     /// The span of the longest needle spelled at `start`, if one is, taking in the
@@ -1031,12 +1219,12 @@ impl Needles {
                 let needle = &self.all[i];
                 let end = spelled_at(haystack, start, &needle.text, scratch)?;
                 let from = if needle.lead {
-                    base64_char_before(haystack, start).unwrap_or(start)
+                    base64_char_before(haystack, start, &mut scratch.read).unwrap_or(start)
                 } else {
                     start
                 };
                 let to = if needle.tail {
-                    base64_char_after(haystack, end).unwrap_or(end)
+                    base64_char_after(haystack, end, &mut scratch.read).unwrap_or(end)
                 } else {
                     end
                 };
@@ -1048,21 +1236,40 @@ impl Needles {
     /// The next place at or after `from` where a spelling can start.
     fn candidate(&self, haystack: &[u8], from: usize) -> Option<usize> {
         let rest = haystack.get(from..)?;
-        let found = match self.few.as_deref() {
-            Some([]) => None,
-            Some([a]) => memchr::memchr(*a, rest),
-            Some([a, b]) => memchr::memchr2(*a, *b, rest),
-            Some([a, b, c]) => memchr::memchr3(*a, *b, *c, rest),
-            _ => rest
-                .iter()
-                .position(|&b| !self.by_byte[usize::from(b)].is_empty()),
-        };
-        found.map(|i| from + i)
+        rest.iter()
+            .position(|&b| !self.by_byte[usize::from(b)].is_empty())
+            .map(|i| from + i)
+    }
+
+    /// [`Needles::candidate`] within what is left of `read`'s budget, the bytes passed
+    /// over counted at [`BYTES_PER_STEP`]: `Err` with where to go on when the budget
+    /// ends first.
+    fn candidate_within(
+        &self,
+        haystack: &[u8],
+        from: usize,
+        read: &mut Reader,
+    ) -> std::result::Result<Option<usize>, usize> {
+        let window = read
+            .budget
+            .saturating_sub(read.steps)
+            .max(1)
+            .saturating_mul(BYTES_PER_STEP);
+        let end = from.saturating_add(window).min(haystack.len());
+        let found = self.candidate(&haystack[..end], from);
+        let passed = found.unwrap_or(end).saturating_sub(from);
+        read.steps = read.steps.saturating_add(passed / BYTES_PER_STEP);
+        match found {
+            None if end < haystack.len() => Err(end),
+            found => Ok(found),
+        }
     }
 
     /// Scan `haystack` from `from`, pushing each occurrence found onto `out` (stopping at
     /// the first when `first_only`), until the end or until `scratch` has done `budget`
-    /// steps. Answers where the next piece starts, or `None` when the scan is done.
+    /// steps. Answers where the next piece starts, or `None` when the scan is done. A
+    /// place whose long run of zeros stopped at the budget is not finished: the next
+    /// piece starts at it again, and reads on from where the run stopped.
     fn piece(
         &self,
         haystack: &[u8],
@@ -1072,20 +1279,30 @@ impl Needles {
         scratch: &mut Scratch,
         out: &mut Vec<(usize, usize)>,
     ) -> Option<usize> {
-        scratch.steps = 0;
-        while let Some(start) = self.candidate(haystack, from) {
-            if let Some(span) = self.at(haystack, start, scratch) {
+        scratch.read.steps = 0;
+        scratch.read.budget = budget;
+        scratch.read.interrupted = false;
+        loop {
+            let start = match self.candidate_within(haystack, from, &mut scratch.read) {
+                Ok(Some(start)) => start,
+                Ok(None) => return None,
+                Err(next) => return Some(next),
+            };
+            let span = self.at(haystack, start, scratch);
+            if scratch.read.interrupted {
+                return Some(start);
+            }
+            if let Some(span) = span {
                 out.push(span);
                 if first_only {
                     return None;
                 }
             }
             from = start + 1;
-            if scratch.steps >= budget {
+            if scratch.read.steps >= budget {
                 return Some(from);
             }
         }
-        None
     }
 
     fn found_in(&self, haystack: &[u8]) -> bool {
@@ -1208,11 +1425,11 @@ const LONGEST_CHAR_BEFORE: usize = 24;
 
 /// Where the spelling of a base64 character (either alphabet) that ends at `end`
 /// starts, the longest such spelling.
-fn base64_char_before(haystack: &[u8], end: usize) -> Option<usize> {
+fn base64_char_before(haystack: &[u8], end: usize, read: &mut Reader) -> Option<usize> {
     let mut ends = Ends::default();
     (end.saturating_sub(LONGEST_CHAR_BEFORE)..end).find(|&from| {
         BASE64_CHARS.chars().any(|c| {
-            char_ends(haystack, from, c, &mut ends);
+            char_ends(haystack, from, c, &mut ends, read);
             ends.as_slice().contains(&end)
         })
     })
@@ -1220,12 +1437,12 @@ fn base64_char_before(haystack: &[u8], end: usize) -> Option<usize> {
 
 /// Where the spelling of a base64 character (either alphabet) at `start` ends, the
 /// longest such spelling.
-fn base64_char_after(haystack: &[u8], start: usize) -> Option<usize> {
+fn base64_char_after(haystack: &[u8], start: usize, read: &mut Reader) -> Option<usize> {
     let mut ends = Ends::default();
     BASE64_CHARS
         .chars()
         .filter_map(|c| {
-            char_ends(haystack, start, c, &mut ends);
+            char_ends(haystack, start, c, &mut ends, read);
             ends.as_slice().iter().copied().max()
         })
         .max()
@@ -1246,15 +1463,14 @@ fn splice(bytes: &[u8], spans: &[(usize, usize)], marker: &[u8]) -> Vec<u8> {
 /// Where `needle` ends if `haystack` spells it from `start`, each character in any of
 /// the spellings [`char_ends`] knows, mixed freely. The longest such spelling wins.
 fn spelled_at(haystack: &[u8], start: usize, needle: &str, scratch: &mut Scratch) -> Option<usize> {
-    let Scratch { now, next, steps } = scratch;
+    let Scratch { now, next, read } = scratch;
     now.clear();
     now.push(start);
     let mut ends = Ends::default();
     for c in needle.chars() {
         next.clear();
         for &at in now.iter() {
-            *steps += 1;
-            char_ends(haystack, at, c, &mut ends);
+            char_ends(haystack, at, c, &mut ends, read);
             for &end in ends.as_slice() {
                 if !next.contains(&end) {
                     next.push(end);
@@ -1296,30 +1512,6 @@ fn hex_value(digits: &[u8]) -> Option<u32> {
         return None;
     }
     u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-}
-
-/// The value of the digits in `haystack` from `at` in `radix` (10 or 16), any number of
-/// leading zeros, and where they end; `None` when there is no digit. A value too large
-/// for a character answers `u32::MAX`, which no character has.
-fn digits_at(haystack: &[u8], at: usize, radix: u32) -> Option<(u32, usize)> {
-    let rest = haystack.get(at..)?;
-    let zeros = rest.iter().take_while(|&&b| b == b'0').count();
-    let digits = rest[zeros..]
-        .iter()
-        .take_while(|b| char::from(**b).is_digit(radix))
-        .count();
-    if zeros + digits == 0 {
-        return None;
-    }
-    let mut value: u32 = 0;
-    for &b in &rest[zeros..zeros + digits] {
-        let digit = char::from(b).to_digit(radix)?;
-        value = value
-            .checked_mul(radix)
-            .and_then(|v| v.checked_add(digit))
-            .unwrap_or(u32::MAX);
-    }
-    Some((value, at + zeros + digits))
 }
 
 /// HTML's named references to ASCII characters, and `&nbsp;` (WHATWG HTML, "Named character
@@ -1389,12 +1581,17 @@ const NAMED_WITHOUT_SEMICOLON: [&[u8]; 9] = [
 /// - `\xNN` for a character up to U+00FF (Python, JavaScript) and `\u{...}` (Rust,
 ///   JavaScript, Swift), any number of leading zeros;
 /// - an HTML character reference: decimal or hex (`x` or `X`, digits in either case)
-///   with any number of leading zeros, with or without the semicolon; or one of
-///   HTML's named references to an ASCII character in [`NAMED`], with its semicolon,
-///   or without it for the legacy ones (`&amp`, `&lt`, `&gt`, `&quot`, in lower or
-///   upper case).
-fn char_ends(haystack: &[u8], at: usize, c: char, ends: &mut Ends) {
+///   with any number of leading zeros, with or without the semicolon (without it, also
+///   when more digits follow the first ones whose value is the character, as in
+///   `&#x2d4f`); or one of HTML's named references to an ASCII character in [`NAMED`],
+///   with its semicolon, or without it for the legacy ones (`&amp`, `&lt`, `&gt`,
+///   `&quot`, in lower or upper case).
+///
+/// A numeric reference or `\u{...}` is read once per place by `read`, which counts the
+/// step and the bytes of digits it reads.
+fn char_ends(haystack: &[u8], at: usize, c: char, ends: &mut Ends, read: &mut Reader) {
     ends.len = 0;
+    read.steps = read.steps.saturating_add(1);
     let Some(&first) = haystack.get(at) else {
         return;
     };
@@ -1483,24 +1680,19 @@ fn char_ends(haystack: &[u8], at: usize, c: char, ends: &mut Ends) {
             ends.push(at + 4);
         }
         // `\u{...}`.
-        if haystack.get(at + 1..at + 3) == Some(b"u{".as_slice()) {
-            if let Some((value, end)) = digits_at(haystack, at + 3, 16) {
-                if value == code && haystack.get(end) == Some(&b'}') {
-                    ends.push(end + 1);
-                }
+        if let Some(r) = read.reference(haystack, at) {
+            if r.value == code && haystack.get(r.end) == Some(&b'}') {
+                ends.push(r.end + 1);
             }
         }
     }
     if first == b'&' {
         // A numeric reference, with or without its semicolon.
-        let numeric = match haystack.get(at + 1..at + 3) {
-            Some([b'#', b'x' | b'X']) => digits_at(haystack, at + 3, 16),
-            Some([b'#', _]) => digits_at(haystack, at + 2, 10),
-            _ => None,
-        };
-        if let Some((value, end)) = numeric {
-            if value == code {
-                ends.push(end + usize::from(haystack.get(end) == Some(&b';')));
+        if let Some(r) = read.reference(haystack, at) {
+            if r.value == code {
+                ends.push(r.end + usize::from(haystack.get(r.end) == Some(&b';')));
+            } else if let Some(end) = r.prefix(haystack, code) {
+                ends.push(end);
             }
         }
         // A named one.
@@ -2199,6 +2391,7 @@ mod scan_tests {
                 "the same, percent-escaped",
                 repeat(almost_escaped.as_bytes()),
             ),
+            ("no place a spelling can start", repeat(b" ")),
             ("ampersands", repeat(b"&")),
             ("backslashes", repeat(b"\\")),
             ("percent signs", repeat(b"%")),
@@ -2208,6 +2401,19 @@ mod scan_tests {
                 b.extend_from_slice(b"115;");
                 b
             }),
+            (
+                "base64 of the value, then a reference with 8 MiB of zeros",
+                {
+                    // The characters that depend on the value alone, so the span reaches
+                    // for the character after: a reference to `A` behind 8 MiB of zeros.
+                    let encoded = crate::base64::encode(SECRET.as_bytes());
+                    let mut b = encoded.as_bytes()[..8 * SECRET.len() / 6].to_vec();
+                    b.extend_from_slice(b"&#");
+                    b.resize(size - 3, b'0');
+                    b.extend_from_slice(b"65;");
+                    b
+                },
+            ),
         ]
     }
 
@@ -2233,10 +2439,21 @@ mod scan_tests {
     #[test]
     #[ignore = "a timing, not a check; run it in a release build"]
     fn scan_timing() {
-        let old = reference::Needles::of(SECRET, None);
-        let new = Needles::of(SECRET, None);
+        let basic = auth::basic("user", SECRET).unwrap();
         let marker = marker("api-key");
-        for (name, body) in timing_bodies() {
+        let zeros = |name: &str| name.contains("zeros");
+        let runs = timing_bodies()
+            .into_iter()
+            .map(|(name, body)| (name.to_string(), body, None))
+            .chain(
+                timing_bodies()
+                    .into_iter()
+                    .filter(|(name, _)| zeros(name))
+                    .map(|(name, body)| (format!("{name}, Basic rule"), body, Some(&basic))),
+            );
+        for (name, body, basic) in runs {
+            let old = reference::Needles::of(SECRET, basic);
+            let new = Needles::of(SECRET, basic);
             let t = std::time::Instant::now();
             let old_found = old.found_in(&body);
             let old_refuse = t.elapsed();
@@ -2274,6 +2491,68 @@ mod scan_tests {
             pendings += 1;
         }
         assert!(pendings > 1, "the scan of 1 MiB never yielded");
+    }
+
+    /// Under an executor: a yield that did not wake its task would hang here.
+    #[test]
+    fn a_large_body_is_scanned_to_its_end_under_an_executor() {
+        let needles = Needles::of(SECRET, None);
+        let marker = marker("api-key");
+        let mut body = vec![SECRET.as_bytes()[0]; 1 << 20];
+        body.extend_from_slice(SECRET.as_bytes());
+        assert!(block_on(needles.found_in_yielding(&body)));
+        let (out, replaced) = block_on(needles.redact(&body, marker.as_bytes()))
+            .ok()
+            .unwrap();
+        assert_eq!(replaced, 1);
+        assert!(out.ends_with(marker.as_bytes()));
+    }
+
+    /// The review's body: base64 of the value, then a reference to `A` behind a long run
+    /// of zeros. The run is read once, in pieces, and the span still takes in the `A`.
+    #[test]
+    fn a_long_run_of_zeros_is_read_in_pieces() {
+        let encoded = crate::base64::encode(SECRET.as_bytes());
+        let mut body = encoded.as_bytes()[..8 * SECRET.len() / 6].to_vec();
+        body.extend_from_slice(b"&#");
+        body.resize(body.len() + (1 << 20), b'0');
+        body.extend_from_slice(b"65;");
+        for basic in [None, auth::basic("user", SECRET).ok()] {
+            let needles = Needles::of(SECRET, basic.as_ref());
+            let spans = needles.spans(&body);
+            assert_eq!(spans, vec![(0, body.len())]);
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut scan = std::pin::pin!(needles.spans_yielding(&body, false));
+            let mut pendings = 0;
+            let found = loop {
+                match std::future::Future::poll(scan.as_mut(), &mut cx) {
+                    std::task::Poll::Ready(found) => break found,
+                    std::task::Poll::Pending => pendings += 1,
+                }
+            };
+            assert_eq!(found, spans);
+            assert!(pendings >= 4, "the run was read in {pendings} pieces");
+        }
+        // Several long runs, scanned in pieces of a few steps, find what one piece does.
+        let needles = Needles::of("a/@&b", None);
+        let run = |code: &str| format!("&#{}{code}", "0".repeat(10_000));
+        let body = format!(
+            "a{}{};{}b and a/{}&b",
+            run("47"),
+            run("64"),
+            run("38"),
+            run("64")
+        );
+        let spans = needles.spans(body.as_bytes());
+        assert_eq!(spans.len(), 2);
+        let mut rng = Rng(5347);
+        for _ in 0..20 {
+            assert_eq!(
+                spans_in_pieces(&needles, body.as_bytes(), false, &mut rng),
+                spans
+            );
+        }
     }
 
     // -----------------------------------------------------------------------------
@@ -2330,7 +2609,22 @@ mod scan_tests {
         if c == '"' {
             forms.push("\\\"".into());
         }
+        // The HTML references main read, kept in the narrow bodies too.
+        if c == '/' {
+            forms.push("&#47;".into());
+            forms.push("&#x2f;".into());
+        }
+        if c == '&' {
+            forms.push("&amp;".into());
+        }
         if wide {
+            // `\xNN` for each UTF-8 byte, and for the code point up to U+00FF.
+            forms.push(
+                c.encode_utf8(&mut utf8)
+                    .bytes()
+                    .map(|b| format!("\\x{b:02X}"))
+                    .collect(),
+            );
             forms.push(format!("&#{code};"));
             forms.push(format!("&#000000000000{code}"));
             forms.push(format!("&#X{code:x};"));
@@ -2386,12 +2680,26 @@ mod scan_tests {
                         out.push_str(&spell(rng, c, wide));
                     }
                 }
-                _ => out.push_str(rng.pick(&["`", "%", "\\", "&", "&#", "\\u", "%2"])),
+                _ => out.push_str(rng.pick(&[
+                    "`", "%", "\\", "&", "&#", "\\u", "%2", "&amp;", "&#47;", "&#x2f;",
+                ])),
             }
         }
         if !wide {
-            // Keep what the old scan cannot read out of the narrow bodies.
+            // Keep what the old scan cannot read out of the narrow bodies, but for the
+            // references it read.
+            let kept = [
+                ("&amp;", "\u{e000}"),
+                ("&#47;", "\u{e001}"),
+                ("&#x2f;", "\u{e002}"),
+            ];
+            for (reference, held) in kept {
+                out = out.replace(reference, held);
+            }
             out = out.replace(['&', 'x', 'X', '{'], "");
+            for (reference, held) in kept {
+                out = out.replace(held, reference);
+            }
         }
         out.into_bytes()
     }
@@ -2421,12 +2729,12 @@ mod scan_tests {
                     .filter_map(|needle| {
                         let end = spelled_at(haystack, start, &needle.text, &mut scratch)?;
                         let from = if needle.lead {
-                            base64_char_before(haystack, start).unwrap_or(start)
+                            base64_char_before(haystack, start, &mut scratch.read).unwrap_or(start)
                         } else {
                             start
                         };
                         let to = if needle.tail {
-                            base64_char_after(haystack, end).unwrap_or(end)
+                            base64_char_after(haystack, end, &mut scratch.read).unwrap_or(end)
                         } else {
                             end
                         };
@@ -2435,6 +2743,30 @@ mod scan_tests {
                     .max_by_key(|&(from, to)| (to - from, std::cmp::Reverse(from)))
             })
             .collect();
+        sorted(spans)
+    }
+
+    /// [`Needles::spans`] (or the first span alone), scanned in pieces of a random
+    /// budget from 1 to 60 steps.
+    fn spans_in_pieces(
+        needles: &Needles,
+        haystack: &[u8],
+        first_only: bool,
+        rng: &mut Rng,
+    ) -> Vec<(usize, usize)> {
+        let mut scratch = Scratch::default();
+        let mut spans = Vec::new();
+        let mut from = 0;
+        while let Some(next) = needles.piece(
+            haystack,
+            from,
+            first_only,
+            1 + rng.below(60),
+            &mut scratch,
+            &mut spans,
+        ) {
+            from = next;
+        }
         sorted(spans)
     }
 
@@ -2450,6 +2782,7 @@ mod scan_tests {
         let marker = "[redacted urn:secret:k]";
         let mut compared = 0;
         let mut with_a_match = 0;
+        let mut with_a_reference = 0;
         while compared < 5_000 {
             let secret = secret(&mut rng, false);
             let basic = basic(&mut rng, &secret);
@@ -2462,6 +2795,15 @@ mod scan_tests {
             let spans = old.spans(&body);
             assert_eq!(new.spans(&body), spans, "secret {secret:?}, body {body:?}");
             assert_eq!(block_on(new.spans_yielding(&body, false)), spans);
+            assert_eq!(
+                spans_in_pieces(&new, &body, false, &mut rng),
+                spans,
+                "in pieces: secret {secret:?}, body {body:?}"
+            );
+            assert_eq!(
+                spans_in_pieces(&new, &body, true, &mut rng).is_empty(),
+                spans.is_empty()
+            );
             assert_eq!(new.found_in(&body), old.found_in(&body));
             assert_eq!(block_on(new.found_in_yielding(&body)), old.found_in(&body));
             assert_eq!(
@@ -2471,11 +2813,16 @@ mod scan_tests {
             let text = String::from_utf8_lossy(&body);
             assert_eq!(new.scrub_text(&text, marker), old.scrub_text(&text, marker));
             with_a_match += usize::from(!spans.is_empty());
+            with_a_reference += usize::from(body.contains(&b'&'));
             compared += 1;
         }
         assert!(
             with_a_match > 2_500,
             "only {with_a_match} bodies held a match"
+        );
+        assert!(
+            with_a_reference > 1_000,
+            "only {with_a_reference} bodies held a reference"
         );
     }
 
@@ -2495,6 +2842,15 @@ mod scan_tests {
                 "secret {secret:?}, body {body:?}"
             );
             assert_eq!(block_on(needles.spans_yielding(&body, false)), spans);
+            assert_eq!(
+                spans_in_pieces(&needles, &body, false, &mut rng),
+                spans,
+                "in pieces: secret {secret:?}, body {body:?}"
+            );
+            assert_eq!(
+                spans_in_pieces(&needles, &body, true, &mut rng).is_empty(),
+                spans.is_empty()
+            );
             assert_eq!(needles.found_in(&body), !spans.is_empty());
             with_a_match += usize::from(!spans.is_empty());
         }
@@ -2549,10 +2905,36 @@ mod scan_tests {
             "a&sol@&b",
             // Named references are case-sensitive.
             "a&SOL;@&b",
-            // Digits run on: this is U+2F40, not a slash and a zero.
-            "a&#x2F40",
+            // Digits run on, and the first ones are not the character: U+022F.
+            "a&#x22F@&b",
         ] {
             assert!(!needles.found_in(body.as_bytes()), "{body}");
         }
+        // A reference without its semicolon before a digit: the first digits whose value
+        // is the character end it.
+        let needles = Needles::of(SECRET, None);
+        let tail = &SECRET["sk-live-".len()..];
+        assert!(tail.starts_with('4'));
+        for body in [
+            format!("sk&#x2dlive&#x2d{tail}"),
+            format!("sk&#45live&#00045{tail}"),
+        ] {
+            assert!(needles.found_in(body.as_bytes()), "{body}");
+        }
+        let needles = Needles::of("a/4b", None);
+        assert!(needles.found_in(b"a&#x2F4b"));
+        assert!(needles.found_in(b"a&#0047&#52b"));
+        // `\xNN` for a character outside ASCII: each UTF-8 byte (C), or the code point
+        // up to U+00FF (Python, JavaScript).
+        let needles = Needles::of("caf\u{e9}-\u{20ac}-key", None);
+        for body in [
+            "caf\\xc3\\xa9-\\xe2\\x82\\xac-key",
+            "caf\\xE9-\\xE2\\x82\\xAC-key",
+            "caf\\xc3%A9-%E2\\x82\\xac-key",
+        ] {
+            assert!(needles.found_in(body.as_bytes()), "{body}");
+        }
+        // U+20AC is beyond `\xNN` as a code point; `\xAC` alone is `¬`.
+        assert!(!needles.found_in(b"caf\\xe9-\\xac-key"));
     }
 }
