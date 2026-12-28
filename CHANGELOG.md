@@ -26,12 +26,25 @@ reaches the agent, an error, the cache or a log.
   nothing is cached; and a use that cannot be logged is not sent.
 - `Secret`'s `Debug` is redacted. It is **not** wiped when dropped: no crate in this
   crate's dependency graph does that.
+- From the first review (PR 64 rework): the door sends no range request (`range=`,
+  `if_range=`, `Range` and `If-Range` in `headers=` are refused) and withholds a 206 or any
+  answer with `Content-Range`; refuses a `url` with a user name or password and a control
+  character in any header argument; withholds an answer (not HEAD) whose `Content-Length`
+  differs from the bytes collected; finds the value and its base64 (both alphabets, with and
+  without padding) in any percent, JSON or HTML spelling, and withholds a redacted answer it
+  cannot redact exactly; cuts the thread of the URL as the caller wrote it, never the URL
+  with the value; keeps empty query pieces; writes `status=` on every final line after the
+  origin answered; hangs "no egress rule names" from the secret's rule-set thread, and
+  answers an absent secret with `Conflict` and an origin's 404 or 410 with `Refused`, so a
+  composition that catches one is never served a stale fallback; and declares
+  `urn:cap:principal:*`.
 
 Changed: `HttpRequest`'s `Debug` no longer prints header values, the URL's query or
 userinfo, or the body (it prints the URL by scheme, host, port and path, header names and
 the body's length). The fields are unchanged. Internal: the send path of
-`HttpEndpoint::invoke` is one private function shared by the plain endpoints and the door;
-the plain endpoints behave as before.
+`HttpEndpoint::invoke` is one private function shared by the plain endpoints and the door,
+taking the golden-thread name apart from the URL it sends; the plain endpoints behave as
+before.
 
 New dev-dependency: `ikigai-secret` 0.6.0, for the test that a use grant does not grant
 ikigai-secret's read.

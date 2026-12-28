@@ -48,12 +48,23 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   api.example.com/x is http"); `NotFound` names the secret ("no egress rule names
   urn:secret:maps-key"); `Conflict` says whether the request was sent ("the request was sent
   and api.example.com answered HTTP 200, but the answer contains the credential, so the answer
-  is withheld"); `Endpoint` says nothing was sent when the use could not be logged. A
+  is withheld"); `Endpoint` says nothing was sent when the use could not be logged. The PR 64
+  rework added refusals in the same form: a range request ("the egress door does not send a
+  range request, because each part of an answer could carry part of the credential past the
+  scan"), a URL with a user name or password, a control character ("the headers argument
+  holds a control character, which a header cannot carry"), an answer that is part of a
+  representation, one whose Content-Length does not match the bytes that arrived, one that
+  cannot be redacted exactly, a secret the store does not hold ("an egress rule covers this
+  use, but the secret store holds no urn:secret:NAME, so nothing was sent"), and an origin's
+  404 ("api.example.com answered HTTP 404 to GET to api.example.com/x with urn:secret:NAME, so
+  the resource is absent or the credential may not see it"). Each names its argument or the
+  host, and says whether anything was sent. A
   redacted answer marks each place with the words `[redacted urn:secret:NAME]` and says how many
   in its type (`egress-redacted=3`). The use line (`UseLine`'s `Display`) is one line of
   `key=value` words: `log:EgressUse urn:secret:NAME principal=… rule=… method=GET host=…
   path=… outcome=ok status=200`, its outcome a word (`sending`, `ok`, `redacted` or the
-  error's kind), never a code alone.
+  error's kind), never a code alone; `status=` follows whenever the origin answered, on an
+  error too (`outcome=refused status=401`).
 - **Documentation**: `README.md`, this file, contributor guidance and Rust API documentation,
   read on GitHub, in an editor or through rustdoc.
 - **Endpoint descriptions**: the titles and summaries of the eight method endpoints and the
@@ -106,7 +117,7 @@ Pass; the source-review rows below record a fresh inspection.
 | Status errors identify which request failed and explain why | Fail | Manual review of `HttpEndpoint::invoke` on 2026-11-12: it passes only `HTTP <status>` as detail to `status::response_error` and discards the origin error body. `get_maps_status_onto_the_typed_error_taxonomy` pins examples such as `refused: HTTP 403`; no request URL or origin explanation is included. |
 | Range errors explain the problem in a sentence | Fail | Manual review of `ParseError::fmt` on 2026-11-12: only a bare code such as `invalid` or `weak-validator` is displayed, as pinned by `tests/range_vectors.rs`. |
 | Egress rule messages are sentences without backticks that name what was refused | Pass | 2026-12-27, `cargo test` (Cargo 1.100.1, rustc 1.100.1): `tests/egress_rules.rs`'s `a_refusal_is_a_sentence_without_backticks` (rule text refusals, including a path a URL would escape and a stored rule's record fields, and `Uncovered`) and `endpoint_refusals_are_sentences_without_backticks_that_name_what_was_refused` (create over an existing id, a stale version, self-approval, a refused `approver`, a missing rule: each names the id, the versions or the principal). Manual review of `src/egress.rs`: no backtick outside doc comments. Covers this module's text, not core's wrapping (next row). |
-| Egress door refusals are sentences without backticks and never hold the value | Pass | 2026-12-27, `cargo test` (Cargo 1.100.1, rustc 1.100.1): `tests/egress_door.rs`'s `door_refusals_are_sentences_without_backticks` (a refused redirect, an uncovered path, a misplaced reference), `the_door_refuses_misplaced_references_and_literals_beside_them` (each refusal names where), and `test_03_the_caller_sees_no_secret` (no answer, error text, `Debug`, use line or trace event holds the value or an encoding of it). The door drops backticks from text the shared send path writes. Covers the detail this crate writes, not core's wrapper (next row). |
+| Egress door refusals are sentences without backticks and never hold the value | Pass | 2026-12-27, `cargo test` (Cargo 1.100.1, rustc 1.100.1): `tests/egress_door.rs`'s `door_refusals_are_sentences_without_backticks` (a refused redirect, an uncovered path, a misplaced reference), `the_door_refuses_misplaced_references_and_literals_beside_them` (each refusal names where), and `test_03_the_caller_sees_no_secret` (no answer, error text, `Debug`, use line or trace event holds the value or an encoding of it). PR 64 rework, 2026-12-27, same toolchain: `door_refusals_are_sentences_without_backticks` now runs every `rework_01` to `rework_09` body as well (range, userinfo, control characters, Content-Length, redaction, absent secret, origin 404, status on the final line), and `test_03_the_caller_sees_no_secret` decodes percent, JSON and HTML escapes in every text before looking. The door drops backticks from text the shared send path writes. Covers the detail this crate writes, not core's wrapper (next row). |
 | Core's wrapping of egress refusals | Fail | 2026-12-27, observed in `endpoint_refusals_are_sentences_without_backticks_that_name_what_was_refused`: ikigai-core 0.5.19's `Display` for `InvalidArgument` prints the argument name in backticks (``invalid argument `content`: …``), and the kernel's own denial of a missing declared scope does too. The test checks the detail this crate writes; the wrapper is core's to change. |
 | Plain-language punctuation and redirect readability | Fail | Manual review on 2026-11-12: denial and authentication strings contain backticks; the body-sending redirect refusal in `HttpEndpoint::invoke` is one long line with a parenthetical. No spoken-output evaluation was performed. |
 | Documentation and catalog presentation | Blocked | No rendered GitHub, rustdoc or host catalog evaluation was performed. Source inspection of endpoint descriptions does not establish accessible headings, navigation or reading order in those interfaces. |
@@ -154,3 +165,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-12-27 | Add the egress rule endpoints' refusals and answers (ledger #5305), with a Pass row for their wording and a Fail row for core's backtick wrapping. |
 | 2026-12-27 | PR 63 rework: the `approval` word now names the last widening (`not-widening` is gone), and the new refusals (a rule path a URL would escape, a stored rule changed at rest) join the no-backtick test. |
 | 2026-12-27 | Add the egress door's refusals, redaction marker and use line (ledger #3745), with a Pass row for their wording. |
+| 2026-12-27 | PR 64 rework: new door refusals (range requests, userinfo, control characters, a partial or short answer, an inexact redaction, an absent secret as `Conflict`, an origin's 404 as `Refused`) and `status=` on every final line after the origin answered; the Pass row's tests cover them. |

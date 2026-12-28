@@ -999,20 +999,25 @@ impl HttpEndpoint {
     /// `caching` are the two places a caller's contract differs: the plain endpoints
     /// pass [`Redirects::Plain`] and [`Caching::Plain`] and keep their published
     /// behavior.
+    // Each argument is one thing a caller decides; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send(
         &self,
         inv: &Invocation<'_>,
         parsed: Url,
+        thread: String,
         mut headers: Vec<(String, String)>,
         body: Vec<u8>,
         redirects: Redirects<'_>,
         caching: Caching,
     ) -> Result<Sent> {
-        // The golden thread for this URL (fragment stripped — not sent on the wire):
-        // a cacheable read depends on it; a mutating call cuts it. The thread stays
-        // on the REQUESTED URL even when redirects are followed — the request
-        // identity (and so the cache key) is the URL the caller named.
-        let thread = url_thread(&parsed);
+        // `thread` is the golden thread for the URL the caller named (fragment
+        // stripped): a cacheable read depends on it; a mutating call cuts it. It stays on
+        // the REQUESTED URL even when redirects are followed, since the request identity
+        // (and so the cache key) is that URL. It is passed apart from `parsed`, the URL
+        // that is sent, because the two differ when a caller's URL is rewritten before
+        // it is sent (the egress door places a secret in the query): a cut listener
+        // hears the thread name, so it must never be built from the sent URL.
         // Only an endpoint-generated condition can validate the offered body.
         let conditional = caching == Caching::Plain
             && self.method.is_cacheable()
@@ -1296,8 +1301,17 @@ impl Endpoint for HttpEndpoint {
             });
         }
 
+        let thread = url_thread(&parsed);
         Ok(self
-            .send(inv, parsed, headers, body, Redirects::Plain, Caching::Plain)
+            .send(
+                inv,
+                parsed,
+                thread,
+                headers,
+                body,
+                Redirects::Plain,
+                Caching::Plain,
+            )
             .await?
             .repr)
     }
@@ -1526,7 +1540,7 @@ fn kernel_cut_iri() -> Iri {
 /// The golden-thread name for a URL: the URL with any fragment removed (a fragment
 /// is client-side only and never reaches the server, so two URLs differing only by
 /// fragment dereference the same resource).
-fn url_thread(url: &Url) -> String {
+pub(crate) fn url_thread(url: &Url) -> String {
     let mut u = url.clone();
     u.set_fragment(None);
     u.to_string()

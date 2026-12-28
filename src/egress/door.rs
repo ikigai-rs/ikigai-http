@@ -45,6 +45,7 @@
 //! kernel serves no hit, so every use reaches the wire and writes its line.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -379,6 +380,28 @@ struct Door {
     seams: Arc<Seams>,
 }
 
+/// The host's transport, keeping the last status the origin answered, so the final use
+/// line names it when the send path turns that status into an error.
+struct Answered {
+    inner: Arc<dyn HttpTransport>,
+    status: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl HttpTransport for Answered {
+    async fn send(
+        &self,
+        request: crate::HttpRequest,
+    ) -> std::result::Result<crate::HttpResponse, String> {
+        let answer = self.inner.send(request).await;
+        if let Ok(response) = &answer {
+            self.status
+                .store(u32::from(response.status), Ordering::SeqCst);
+        }
+        answer
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Step 1: the arguments
 // ---------------------------------------------------------------------------------
@@ -416,6 +439,14 @@ impl Parsed {
         format!("{SECRET_PREFIX}{}", self.name)
     }
 }
+
+/// Why the door sends no range request: each part of an echo would be too short to
+/// recognize, so two parts could carry the credential out in halves.
+const NO_RANGES: &str = "the egress door does not send a range request, because each part of \
+     an answer could carry part of the credential past the scan";
+
+/// The arguments the door turns into request headers.
+const HEADER_ARGS: [&str; 4] = ["accept", "authorization", "content_type", "headers"];
 
 const WHERE_A_REFERENCE_GOES: &str = "a secret reference may only be the whole authorization \
      value, a whole header value in headers, or a whole query parameter value";
@@ -462,6 +493,11 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
             "the egress door never caches an answer, so it takes no max_age",
         ));
     }
+    for arg in ["range", "if_range"] {
+        if request.args.contains_key(arg) {
+            return Err(invalid(arg, NO_RANGES));
+        }
+    }
     // Every argument is searched, so each must be readable here.
     let mut texts: Vec<(&str, String)> = Vec::new();
     for (name, arg) in &request.args {
@@ -486,10 +522,36 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
             ),
         ));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(
+            "url",
+            "the url carries a user name or password, which some HTTP clients send as a \
+             second Authorization header; name the host alone",
+        ));
+    }
     let host = url
         .host_str()
         .ok_or_else(|| invalid("url", "the URL has no host"))?
         .to_string();
+    // A control character in a header could end the header and start another.
+    for arg in HEADER_ARGS {
+        if let Ok(text) = inv.inline_str(arg) {
+            let lines: Vec<&str> = if arg == "headers" {
+                text.lines().collect()
+            } else {
+                vec![text]
+            };
+            if lines.iter().any(|line| line.chars().any(char::is_control)) {
+                return Err(invalid(
+                    arg,
+                    format!(
+                        "the {arg} argument holds a control character, which a header cannot \
+                         carry"
+                    ),
+                ));
+            }
+        }
+    }
     let port = url.port_or_known_default().unwrap_or(443);
 
     // The candidates: references in a position a placement can name.
@@ -591,6 +653,11 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
 
     let mut headers = request_headers(inv);
     if let Some((header, _)) = headers.iter().find(|(header, _)| {
+        header.eq_ignore_ascii_case("range") || header.eq_ignore_ascii_case("if-range")
+    }) {
+        return Err(invalid("headers", format!("{NO_RANGES} ({header})")));
+    }
+    if let Some((header, _)) = headers.iter().find(|(header, _)| {
         ROUTING_HEADERS
             .iter()
             .any(|routing| header.eq_ignore_ascii_case(routing))
@@ -654,9 +721,16 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
 // The scrubber
 // ---------------------------------------------------------------------------------
 
-/// The value and each encoding of it the door looks for. Its `Debug` redacts.
-#[derive(Default)]
-struct Needles(Vec<Vec<u8>>);
+/// The value and each encoding of it the door looks for, each matched in any spelling
+/// (see [`spelled_at`]), and the bytes a spelling of one can start with. Its `Debug`
+/// redacts.
+struct Needles(Vec<String>, [bool; 256]);
+
+impl Default for Needles {
+    fn default() -> Self {
+        Needles(Vec::new(), [false; 256])
+    }
+}
 
 impl fmt::Debug for Needles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -664,64 +738,250 @@ impl fmt::Debug for Needles {
     }
 }
 
+/// An answer the door cannot redact exactly: two occurrences overlap, or one is still
+/// found after the replacement.
+struct Inexact;
+
 impl Needles {
-    /// The raw value, standard base64 of it, its percent-encoded and JSON-escaped forms
-    /// when they differ, and a Basic value's credentials.
+    /// The raw value; base64 of it in the standard and URL-safe alphabets, with and
+    /// without padding; and a Basic value's credentials in the same four forms.
     fn of(value: &str, basic: Option<&auth::Authorization>) -> Self {
-        let mut all: Vec<Vec<u8>> = vec![
-            value.as_bytes().to_vec(),
-            crate::base64::encode(value.as_bytes()).into_bytes(),
-            utf8_percent_encode(value, QUERY_VALUE)
-                .to_string()
-                .into_bytes(),
-        ];
-        if let Ok(json) = serde_json::to_string(value) {
-            all.push(json.as_bytes()[1..json.len() - 1].to_vec());
-        }
+        let mut all: Vec<String> = vec![value.to_string()];
+        let mut standard = vec![crate::base64::encode(value.as_bytes())];
         if let Some(auth) = basic {
-            all.push(auth.credentials().as_bytes().to_vec());
+            standard.push(auth.credentials().to_string());
+        }
+        for padded in standard {
+            let url_safe = padded.replace('+', "-").replace('/', "_");
+            for form in [padded, url_safe] {
+                all.push(form.trim_end_matches('=').to_string());
+                all.push(form);
+            }
         }
         all.retain(|n| !n.is_empty());
-        // Longest first, so a longer encoding is replaced before a value inside it.
         all.sort_by_key(|n| std::cmp::Reverse(n.len()));
         all.dedup();
-        Needles(all)
+        // Every spelling starts with the first character's first byte, a percent sign, a
+        // backslash, an ampersand, or a plus sign for a space.
+        let mut starts = [false; 256];
+        for &byte in b"%\\&+" {
+            starts[usize::from(byte)] = true;
+        }
+        for needle in &all {
+            starts[usize::from(needle.as_bytes()[0])] = true;
+        }
+        Needles(all, starts)
+    }
+
+    /// The end of the longest needle spelled at `start`, if one is.
+    fn at(&self, haystack: &[u8], start: usize) -> Option<usize> {
+        if !self.1[usize::from(haystack[start])] {
+            return None;
+        }
+        self.0
+            .iter()
+            .filter_map(|needle| spelled_at(haystack, start, needle))
+            .max()
     }
 
     fn found_in(&self, haystack: &[u8]) -> bool {
-        self.0.iter().any(|n| find(haystack, n, 0).is_some())
+        (0..haystack.len()).any(|start| self.at(haystack, start).is_some())
     }
 
-    /// Replace every occurrence, answering the new bytes and how many were replaced.
-    fn redact(&self, bytes: &[u8], marker: &[u8]) -> (Vec<u8>, usize) {
-        let mut out = bytes.to_vec();
-        let mut count = 0;
-        for needle in &self.0 {
-            let mut next = Vec::with_capacity(out.len());
-            let mut at = 0;
-            while let Some(hit) = find(&out, needle, at) {
-                next.extend_from_slice(&out[at..hit]);
-                next.extend_from_slice(marker);
-                at = hit + needle.len();
-                count += 1;
+    /// Every occurrence, as `(start, end)`, the longest at each start.
+    fn spans(&self, haystack: &[u8]) -> Vec<(usize, usize)> {
+        (0..haystack.len())
+            .filter_map(|start| self.at(haystack, start).map(|end| (start, end)))
+            .collect()
+    }
+
+    /// Replace every occurrence with `marker`, answering the new bytes and how many
+    /// were replaced, or [`Inexact`] when an occurrence cannot be replaced whole.
+    fn redact(
+        &self,
+        bytes: &[u8],
+        marker: &[u8],
+    ) -> std::result::Result<(Vec<u8>, usize), Inexact> {
+        let mut chosen: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in self.spans(bytes) {
+            match chosen.last() {
+                Some(&(_, last)) if start < last && end > last => return Err(Inexact),
+                Some(&(_, last)) if start < last => {}
+                _ => chosen.push((start, end)),
             }
-            next.extend_from_slice(&out[at..]);
-            out = next;
         }
-        (out, count)
+        let out = splice(bytes, &chosen, marker);
+        if self.found_in(&out) {
+            return Err(Inexact);
+        }
+        Ok((out, chosen.len()))
     }
 
+    /// Error text with every occurrence replaced; overlapping occurrences are replaced
+    /// as one.
     fn scrub_text(&self, text: &str, marker: &str) -> String {
-        let (bytes, _) = self.redact(text.as_bytes(), marker.as_bytes());
-        String::from_utf8_lossy(&bytes).replace('`', "")
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in self.spans(text.as_bytes()) {
+            match merged.last_mut() {
+                Some(last) if start < last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        let out = splice(text.as_bytes(), &merged, marker.as_bytes());
+        String::from_utf8_lossy(&out).replace('`', "")
     }
 }
 
-fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+fn splice(bytes: &[u8], spans: &[(usize, usize)], marker: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    for &(start, end) in spans {
+        out.extend_from_slice(&bytes[at..start]);
+        out.extend_from_slice(marker);
+        at = end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
+}
+
+/// Where `needle` ends if `haystack` spells it from `start`, each character in any of
+/// the spellings [`char_ends`] knows, mixed freely. The longest such spelling wins.
+fn spelled_at(haystack: &[u8], start: usize, needle: &str) -> Option<usize> {
+    let mut positions = vec![start];
+    for c in needle.chars() {
+        let mut next: Vec<usize> = Vec::new();
+        for &at in &positions {
+            for end in char_ends(haystack, at, c) {
+                if !next.contains(&end) {
+                    next.push(end);
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        positions = next;
+    }
+    positions.into_iter().max()
+}
+
+fn hex_value(digits: &[u8]) -> Option<u32> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    (from..=haystack.len() - needle.len()).find(|&i| haystack[i..].starts_with(needle))
+    u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+/// Where the character `c` ends if `haystack` spells it at `at`:
+///
+/// - its UTF-8 bytes, each as itself or a percent escape in either case, and `+` for a
+///   space (form encoding);
+/// - a JSON escape: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, or `\uXXXX` in
+///   either case, a surrogate pair beyond the BMP;
+/// - an HTML character reference: decimal or hex in either case, or one of the named
+///   ones that escape markup and URL characters (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+///   `&apos;`, `&sol;`, `&equals;`, `&plus;`, `&percnt;`, `&colon;`, `&num;`,
+///   `&quest;`, `&lowbar;`, `&period;`).
+fn char_ends(haystack: &[u8], at: usize, c: char) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let Some(&first) = haystack.get(at) else {
+        return ends;
+    };
+    // The bytes, each literal or percent-escaped.
+    let mut utf8 = [0u8; 4];
+    let mut positions = vec![at];
+    for &byte in c.encode_utf8(&mut utf8).as_bytes() {
+        let mut next = Vec::new();
+        for &p in &positions {
+            if haystack.get(p) == Some(&byte) {
+                next.push(p + 1);
+            }
+            if haystack.get(p) == Some(&b'%')
+                && haystack
+                    .get(p + 1..p + 3)
+                    .and_then(hex_value)
+                    .is_some_and(|v| v == u32::from(byte))
+            {
+                next.push(p + 3);
+            }
+        }
+        positions = next;
+    }
+    ends.extend(positions);
+    if c == ' ' && first == b'+' {
+        ends.push(at + 1);
+    }
+    if first == b'\\' {
+        let short = match c {
+            '"' => Some(b'"'),
+            '\\' => Some(b'\\'),
+            '/' => Some(b'/'),
+            '\u{8}' => Some(b'b'),
+            '\u{c}' => Some(b'f'),
+            '\n' => Some(b'n'),
+            '\r' => Some(b'r'),
+            '\t' => Some(b't'),
+            _ => None,
+        };
+        if short.is_some() && haystack.get(at + 1).copied() == short {
+            ends.push(at + 2);
+        }
+        let mut units = [0u16; 2];
+        let mut p = at;
+        let mut matched = true;
+        for unit in c.encode_utf16(&mut units).iter() {
+            let escaped = haystack.get(p..p + 2) == Some(b"\\u".as_slice())
+                && haystack
+                    .get(p + 2..p + 6)
+                    .and_then(hex_value)
+                    .is_some_and(|v| v == u32::from(*unit));
+            if !escaped {
+                matched = false;
+                break;
+            }
+            p += 6;
+        }
+        if matched {
+            ends.push(p);
+        }
+    }
+    if first == b'&' {
+        if let Some(semi) = haystack
+            .get(at + 1..haystack.len().min(at + 12))
+            .and_then(|rest| rest.iter().position(|&b| b == b';'))
+        {
+            let entity = &haystack[at + 1..at + 1 + semi];
+            let code = match entity {
+                [b'#', b'x' | b'X', digits @ ..] => hex_value(digits),
+                [b'#', digits @ ..]
+                    if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) =>
+                {
+                    std::str::from_utf8(digits)
+                        .ok()
+                        .and_then(|d| d.parse().ok())
+                }
+                b"amp" => Some(u32::from('&')),
+                b"lt" => Some(u32::from('<')),
+                b"gt" => Some(u32::from('>')),
+                b"quot" => Some(u32::from('"')),
+                b"apos" => Some(u32::from('\'')),
+                b"sol" => Some(u32::from('/')),
+                b"equals" => Some(u32::from('=')),
+                b"plus" => Some(u32::from('+')),
+                b"percnt" => Some(u32::from('%')),
+                b"colon" => Some(u32::from(':')),
+                b"num" => Some(u32::from('#')),
+                b"quest" => Some(u32::from('?')),
+                b"lowbar" => Some(u32::from('_')),
+                b"period" => Some(u32::from('.')),
+                _ => None,
+            };
+            if code == Some(u32::from(c)) {
+                ends.push(at + semi + 2);
+            }
+        }
+    }
+    ends
 }
 
 fn marker(name: &str) -> String {
@@ -820,6 +1080,9 @@ impl Door {
     /// The one covering rule (step 3).
     fn rule(&self, inv: &Invocation<'_>, parsed: &Parsed) -> Result<Rule> {
         let reference = parsed.reference();
+        // Read before anything can fail: on a kernel with a clock this makes every later
+        // failure volatile, so a composition that catches one is never cached.
+        let now = inv.now();
         let named: Vec<Rule> = self
             .seams
             .rules
@@ -829,6 +1092,9 @@ impl Door {
             .filter(|rule| rule.secret() == parsed.name)
             .collect();
         if named.is_empty() {
+            // A miss is cached by a composition that catches it, hung from what the
+            // failure depended on: the thread every rule write for this secret cuts.
+            inv.depends_on(super::secret_thread(&parsed.name));
             return Err(Error::NotFound(format!("no egress rule names {reference}")));
         }
         let request = Use::new(
@@ -838,7 +1104,7 @@ impl Door {
             &parsed.host,
             parsed.port,
             parsed.url.path(),
-            inv.now(),
+            now,
         );
         let verdicts: Vec<(&Rule, std::result::Result<(), Uncovered>)> = named
             .iter()
@@ -929,14 +1195,16 @@ impl Door {
             Placement::Query(param) => {
                 let query = url.query().unwrap_or("").to_string();
                 let encoded = utf8_percent_encode(value, QUERY_VALUE).to_string();
-                let rebuilt: Vec<String> = raw_pairs(&query)
-                    .into_iter()
-                    .map(|(name, raw)| match raw {
-                        Some(raw) if decoded(name) == *param && decoded(raw) == reference => {
+                // Every piece as written, empty ones and a trailing `&` included.
+                let rebuilt: Vec<String> = query
+                    .split('&')
+                    .map(|piece| match piece.split_once('=') {
+                        Some((name, raw))
+                            if decoded(name) == *param && decoded(raw) == reference =>
+                        {
                             format!("{name}={encoded}")
                         }
-                        Some(raw) => format!("{name}={raw}"),
-                        None => name.to_string(),
+                        _ => piece.to_string(),
                     })
                     .collect();
                 url.set_query(Some(&rebuilt.join("&")));
@@ -995,7 +1263,13 @@ impl Door {
                 ))
             })?
             .ok_or_else(|| {
-                Error::NotFound(format!("the secret {reference} is not in the secret store"))
+                // Not `NotFound`: no write the kernel sees creates a secret, so a miss
+                // here has no thread to hang a caught fallback from (core caches a
+                // caught `NotFound`, and never a caught `Conflict`).
+                Error::Conflict(format!(
+                    "an egress rule covers this use, but the secret store holds no \
+                     {reference}, so nothing was sent"
+                ))
             })?;
         let Placed {
             headers,
@@ -1073,19 +1347,43 @@ impl Door {
             }
             Ok(())
         };
-        let endpoint = HttpEndpoint::new(self.method, self.seams.transport.clone())
+        let answered = Arc::new(AtomicU32::new(0));
+        let transport = Arc::new(Answered {
+            inner: self.seams.transport.clone(),
+            status: answered.clone(),
+        });
+        let endpoint = HttpEndpoint::new(self.method, transport)
             .with_max_response_bytes(self.seams.max_response_bytes);
         let sent = endpoint
             .send(
                 inv,
                 url,
+                // The thread is the URL as the caller wrote it, with the reference: a
+                // cut listener hears it, so it never holds the placed value.
+                crate::url_thread(&parsed.url),
                 headers,
                 parsed.body.clone(),
                 Redirects::Judged(&judge),
                 Caching::Never,
             )
-            .await?;
-        progress.status = Some(sent.status);
+            .await;
+        // The last status the origin answered, on an error too.
+        progress.status = match answered.load(Ordering::SeqCst) {
+            0 => None,
+            status => u16::try_from(status).ok(),
+        };
+        let sent = sent.map_err(|error| match (error, progress.status) {
+            // The status table's 404 and 410. Under a credential an origin's 404 can
+            // mean the credential may not see the resource, and nothing the kernel
+            // sees cuts a thread when that changes: core caches a caught `NotFound`
+            // and never a caught `Refused`.
+            (Error::NotFound(_), Some(status)) => Error::Refused(format!(
+                "{} answered HTTP {status} to {to} with {reference}, so the resource is \
+                 absent or the credential may not see it",
+                parsed.host
+            )),
+            (error, _) => error,
+        })?;
         let status = sent.status;
 
         // 8. Scan the answer.
@@ -1105,6 +1403,33 @@ impl Door {
                  credential",
             ));
         }
+        let named = |name: &str| {
+            sent.headers
+                .iter()
+                .filter(|(h, _)| h.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+                .collect::<Vec<&str>>()
+        };
+        if status == 206 || !named("content-range").is_empty() {
+            return Err(withheld(
+                "it is part of a representation (HTTP 206 or a Content-Range), and each part \
+                 could carry part of the credential past the scan",
+            ));
+        }
+        // HEAD collects no body, and a 304's length is the selected representation's.
+        let lengths = named("content-length");
+        if self.method != Method::Head && status != 304 && !lengths.is_empty() {
+            let arrived = sent.repr.bytes.len();
+            if !lengths
+                .iter()
+                .all(|length| length.parse::<usize>().ok() == Some(arrived))
+            {
+                return Err(withheld(&format!(
+                    "its Content-Length does not match the {arrived} bytes that arrived, so \
+                     it may have been cut short"
+                )));
+            }
+        }
         let echoed = |served_only: bool| {
             sent.headers.iter().any(|(h, v)| {
                 (!served_only || h.eq_ignore_ascii_case("content-type"))
@@ -1120,7 +1445,13 @@ impl Door {
                 }
                 let (bytes, count) = progress
                     .needles
-                    .redact(&repr.bytes, marker(&parsed.name).as_bytes());
+                    .redact(&repr.bytes, marker(&parsed.name).as_bytes())
+                    .map_err(|Inexact| {
+                        withheld(
+                            "the credential appears in it in a way that cannot be replaced \
+                             exactly",
+                        )
+                    })?;
                 if count > 0 {
                     progress.redacted = true;
                     repr = Representation::new(
@@ -1219,12 +1550,13 @@ impl Endpoint for Door {
                 "Send an HTTP {method} over https with a stored secret placed where an egress \
                  rule allows. Pass urn:secret:NAME as the whole authorization value, a whole \
                  header value or a whole query parameter value. Needs urn:cap:secret:use:NAME, \
-                 the net grant and a principal. Never cached; every use is logged; the value \
-                 never reaches the answer."
+                 the net grant and a principal. No range requests. Never cached; every use is \
+                 logged; the value never reaches the answer."
             ))
             .verb(self.method.verb())
             .requires("urn:cap:net:*")
             .requires("urn:cap:secret:use:*")
+            .requires("urn:cap:principal:*")
             .output(if self.method == Method::Head {
                 "text/plain"
             } else {
@@ -1239,11 +1571,6 @@ impl Endpoint for Door {
             .input(header(
                 "authorization",
                 "urn:secret:NAME, for a rule that places the secret in Authorization",
-            ))
-            .input(header("range", "value for the Range header"))
-            .input(header(
-                "if_range",
-                "strong entity tag or HTTP-date for If-Range",
             ))
             .input(header(
                 "headers",

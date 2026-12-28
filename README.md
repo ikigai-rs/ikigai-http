@@ -339,35 +339,58 @@ the agent, an error, the cache or a log.
 
 | IRI | Verb | Requires |
 |---|---|---|
-| `urn:http:egress:get`, `:head`, `:post`, `:put`, `:patch`, `:delete`, `:propfind`, `:report` | the method's own verb, as `urn:http:*` | `urn:cap:net:*`, `urn:cap:secret:use:*`, plus `urn:cap:kernel:cut` for POST, PUT, PATCH and DELETE |
+| `urn:http:egress:get`, `:head`, `:post`, `:put`, `:patch`, `:delete`, `:propfind`, `:report` | the method's own verb, as `urn:http:*` | `urn:cap:net:*`, `urn:cap:secret:use:*`, `urn:cap:principal:*`, plus `urn:cap:kernel:cut` for POST, PUT, PATCH and DELETE |
 
 - **Where a reference goes.** The whole `authorization=` value (a Bearer or Basic rule), a
   whole header value in `headers=` (a header rule), or a whole query parameter value of an
   `https` URL (a query rule). A reference anywhere else, inside a longer value, two references,
-  a literal credential in the same position, `max_age=`, and a URL that is not `https` are
-  refused with `InvalidArgument`. Bodies are never a placement.
+  a literal credential in the same position, `max_age=`, a URL that is not `https` or that
+  carries a user name or password, a range request (`range=`, `if_range=`, or `Range` or
+  `If-Range` in `headers=`), and a control character in any header argument or `headers=`
+  line are refused with `InvalidArgument`. Bodies are never a placement.
 - **Order of checks.** The use grant `urn:cap:secret:use:<name>` (an exclusion
   `urn:cap:secret:use:-<name>` refuses it) and a principal come first, before any rule or
   secret is read: a caller without them gets the same `Denied` whether or not the rule or the
   secret exists. Then the one covering rule (none naming the secret: `NotFound`; none
   covering: `Denied`; two covering: `Conflict`), then the net ACL, then the `sending` line,
-  and only then the value.
+  and only then the value. The rules are read once per call: every redirect hop is judged
+  against the rule read at the start, so a rule removed while a call follows a redirect
+  still covers that call.
+- **A rule judges the request line only:** the method, host, port and path. It does not
+  look at the other headers, so a GET-only rule still lets the caller send
+  `X-HTTP-Method-Override: DELETE` or `X-Original-URL: /admin`, which some servers obey.
+  Whether the door should refuse such headers is an open decision for the owner; until then,
+  a rule for an origin that honors them grants what those headers can reach.
 - **Placement.** Through `auth::bearer` and `auth::basic`, or as the header's value, or
-  percent-encoded into its query parameter, leaving every other byte of the URL as written. A
+  percent-encoded into its query parameter, leaving every other byte of the URL as written
+  (empty pieces such as `a=1&&b=2` and a trailing `&` included). A
   value shorter than 16 bytes, not UTF-8, or that the helper refuses is `Conflict`.
 - **Redirects.** Only GET and HEAD, only to `https` on the same host and port, only to a path
   the same rule covers, and never under a query rule. Everything else is `Denied` and nothing
   is sent to the target.
 - **Echoes.** The door asks for `Accept-Encoding: identity`, refuses a compressed answer, and
-  scans the headers and the whole collected body for the value, its base64, its
-  percent-encoded and JSON-escaped forms and a Basic value's credentials. Under `echo: refuse`
-  (the default) the answer is withheld with `Conflict`, saying the request was sent; under
-  `echo: redact` each occurrence becomes `[redacted urn:secret:<name>]` and the type carries
-  `egress-redacted=<count>`. Every error the door returns is scrubbed the same way.
+  withholds (`Conflict`) a part of a representation (HTTP 206 or any `Content-Range`) and,
+  except for HEAD, an answer whose `Content-Length` differs from the bytes that arrived. It
+  scans the headers and the whole collected body for the value and for its base64 and a Basic
+  value's credentials, in both base64 alphabets with and without padding, each in any
+  spelling: percent escapes in either case for any subset of characters, every JSON escape
+  (`\/`, `\uXXXX`), and HTML character references. Under `echo: refuse` (the default) the
+  answer is withheld with `Conflict`, saying the request was sent; under `echo: redact` each
+  occurrence becomes `[redacted urn:secret:<name>]` and the type carries
+  `egress-redacted=<count>`, and an answer where an occurrence cannot be replaced exactly (two
+  overlap) is withheld. Every error the door returns is scrubbed the same way. What the scan
+  does not find is listed in the design ("Where the build differs", item 14).
 - **Never cached.** Every answer and every failure keeps `Always`, so every use reaches the wire
-  and is logged.
+  and is logged. A composition that catches a door failure is never served a stale fallback:
+  "no egress rule names" (`NotFound`) hangs from `urn:http:egress:rule-set:secret:<name>`,
+  which every rule write for that secret cuts; a secret absent from the store is `Conflict`
+  and an origin's 404 or 410 is `Refused`, both of which core never caches for a caller that
+  catches them, with or without a clock.
+- **Thread names.** A write cuts the golden thread of the URL as the caller wrote it, with
+  the reference in it, so a cut listener never hears a placed value.
 - **Logged, or not sent.** Each use writes a `sending` line before the value is fetched and a
-  final line after (`ok`, `redacted`, or the error's kind). If the `sending` line cannot be
+  final line after (`ok`, `redacted`, or the error's kind, with `status=` whenever the origin
+  answered, on an error too). If the `sending` line cannot be
   written, nothing is fetched or sent; if the final line cannot, the answer is withheld.
 - **The value.** `Secret` has a redacted `Debug` and no `Display`. It is **not wiped when
   dropped**: no crate in this crate's dependency graph wipes memory, and this crate does not
