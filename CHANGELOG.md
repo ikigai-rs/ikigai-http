@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+Added an OAuth 2 client behind the `oauth` feature, off by default (ledger #4245): access
+tokens the egress door places, obtained and renewed through the host's transport. The
+protocol is `oauth2` 5.0.0 with default features off.
+
+- `oauth::TokenSource` is a `SecretSource`: a name registered with `with_client` is
+  answered with an access token it obtains and keeps until shortly before expiry, renewed
+  once however many callers ask at once; every other name passes to the host's source.
+- `oauth::TokenClient` holds the token endpoint (an exact `https` URL), the client id, the
+  name of the client secret and the scopes. Grants: `Grant::ClientCredentials` and
+  `Grant::RefreshToken` with rotation. No implicit or password grant. The device and
+  authorization code grants are not in this release.
+- A client secret is sent as the Basic password only where exactly one egress rule lets it
+  go to the token endpoint. A token request follows no redirect; its body and answer never
+  reach an error, a log line or a caller.
+- `oauth::RefreshTokenStore` (`read`, and `replace` old with new in one step) is the host's
+  seam for refresh tokens; `oauth::MemoryRefreshTokenStore` keeps them in memory and loses
+  them at a restart. A refused or concurrently replaced refresh token stops the client
+  until `TokenSource::resume`, with a sentence that says a person must sign in again.
+- A DPoP token or a server that requires DPoP is refused with a sentence that says so. A
+  rule that would put an access token in a query parameter is refused.
+- `egress::SecretSource` gains `obtain`, an async method with a default that calls `get`,
+  and the door reads secrets through it; `egress::Unobtained` is its error. Existing
+  `SecretSource` implementations compile unchanged.
+
 Changed: the egress door refuses headers that change a request's method or address
 (ledger #5345). A rule judges the method, host, port and path, and some servers let a
 header replace the method or the path, so the secret could be used for what the rule does

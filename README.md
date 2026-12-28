@@ -489,6 +489,63 @@ assert_eq!(lines.len(), 2);
 assert!(lines[1].ends_with("outcome=ok status=200"));
 ```
 
+## OAuth 2 access tokens through the door (feature `oauth`)
+
+Off by default; turn it on with `features = ["oauth"]` (ledger #4245). An OAuth 2 access
+token is a secret with an expiry: a `TokenSource` obtains it from the token endpoint, keeps it
+until shortly before it expires, and hands it to the egress door as the door's `SecretSource`.
+A caller names it like any other secret (`authorization=urn:secret:billing-api`) and needs the
+same grant to use it (`urn:cap:secret:use:billing-api`); a caller without the grant is refused
+before any token is requested, and no caller ever receives the token.
+
+The protocol is the [`oauth2`](https://crates.io/crates/oauth2) crate's, 5.0 with its default
+features (and so `reqwest`) off. Every token request goes over the host's `HttpTransport` to
+the exact `https` token endpoint the host configured, follows no redirect, and its body and
+answer never reach a log line, an error or the caller.
+
+```rust,ignore
+use ikigai_http::oauth::{Grant, MemoryRefreshTokenStore, TokenClient, TokenSource};
+
+let tokens = TokenSource::new(host_secrets, transport.clone(), rules.clone(), clock)
+    // Client credentials: the client secret `urn:secret:billing-client-secret` goes in the
+    // Basic header, only where an egress rule lets it go (POST to the token endpoint, as
+    // the Basic password of this client id).
+    .with_client("billing-api", TokenClient::new(
+        "https://auth.example.com/oauth/token", "billing-agent", Grant::ClientCredentials)?
+        .with_client_secret("billing-client-secret")
+        .with_scopes(["invoices:read"]))
+    // Refresh token with rotation: the refresh token lives in a store the host provides.
+    .with_client("calendar", TokenClient::new(
+        "https://auth.example.com/oauth/token", "calendar-agent",
+        Grant::RefreshToken { store: refresh_store, name: "calendar-refresh".into() })?);
+let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
+```
+
+- **Grants in this build:** client credentials, and refresh token with rotation. The device
+  grant (RFC 8628) and the authorization code grant with PKCE are not built yet. There is no
+  implicit and no password grant (RFC 9700), and there will be none.
+- **Renewal.** A token is renewed one minute before its `expires_in` (at most half its
+  lifetime; `TokenClient::with_renew_before`), and one without `expires_in` is kept five
+  minutes (`with_assumed_lifetime`). However many callers ask at once, one request is made.
+- **Refresh tokens are the host's to keep.** A host provides a `RefreshTokenStore`: `read`, and
+  `replace(name, old, new)`, which replaces the old token with the new one in one step only if
+  it is still the old one. `MemoryRefreshTokenStore` keeps tokens in memory. **Without a
+  durable store, a restart loses the rotated refresh token:** the host loads the old one
+  again, which the server has already seen used, so the server refuses it, the client stops,
+  and a person must sign in again. A durable store's `replace` must be atomic (a
+  compare-and-swap in one transaction).
+- **A reused refresh token stops the client.** When the server refuses a refresh token
+  (`invalid_grant`), or another user of the store replaced it meanwhile, the client treats it
+  as a compromise: every use answers `Conflict` with a sentence that says a person must sign in
+  again and should revoke the client's tokens if they did not expect this. After a person signs
+  in and the host stores the new refresh token, `TokenSource::resume` starts the client again.
+- **Refused:** a token type other than Bearer; a server that requires DPoP (RFC 9449), with a
+  sentence that says so (DPoP is ledger #4247); an egress rule that would put the token in a
+  query parameter (RFC 9700 keeps access tokens out of URLs).
+- **What the door needed:** `SecretSource::obtain`, an async method whose default calls `get`,
+  so a source can fetch a value before handing it over. A host's existing `SecretSource`
+  compiles unchanged.
+
 ## Conformance
 
 The module **passes

@@ -150,6 +150,16 @@ The first review of PR 64 (2026-12-27) added these; each has a test in
     or the body (such as `_method`, which Rails, Laravel and Spring's
     `HiddenHttpMethodFilter` read from a form). A rule for an origin that honors one of
     those still grants what it can reach.
+21. **The door reads a secret through `SecretSource::obtain`** (ledger #4245). The design's
+    seam was a synchronous `get`; an OAuth 2 access token must sometimes be fetched from a
+    token endpoint over the host's asynchronous transport before it can be handed over. So
+    `SecretSource` gained `obtain`, an async method whose default calls `get` and reports
+    its error as before ("the secret store could not be read", text dropped). The crate's
+    own `oauth::TokenSource` overrides it and may answer one of its own sentences
+    (`Unobtained`), which never hold a token, a client secret or any part of a token
+    endpoint's answer. A source outside the crate can only answer the store-unreadable
+    error. Step 6 is otherwise unchanged: still after the `sending` line, so a token
+    request is never made for a use that could not be logged.
 
 ## The problem
 
