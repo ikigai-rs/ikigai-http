@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+Added the egress door (ledger #3745), step 2 of the egress credential door
+(`docs/egress-credentials.md`): an agent sends `urn:secret:<name>` where a credential
+goes, and the door places the real value on the request at the wire. The value never
+reaches the agent, an error, the cache or a log.
+
+- `egress::door_space(transport, rules, secrets, audit)` binds `urn:http:egress:get`,
+  `:head`, `:post`, `:put`, `:patch`, `:delete`, `:propfind` and `:report`, each with its
+  method's verb. They declare `urn:cap:net:*` and `urn:cap:secret:use:*` (and
+  `urn:cap:kernel:cut` for the four writes); the door checks `urn:cap:secret:use:<name>`,
+  refuses its exclusion, and needs a principal. `door_space_with` sets the response limit.
+- New host seams: `SecretSource` (hands the door a `Secret` by name; adapt
+  `ikigai_secret::Backend::get`) and `EgressAudit` (writes a `UseLine`; adapt ikigai-log's
+  `LogHandle::write`). A host mounts no door until it supplies all three seams;
+  `ikigai_http::space` mounts none.
+- A reference is the whole `authorization=` value, a whole header value, or a whole query
+  parameter value. The secret is placed through `auth::bearer` and `auth::basic`, never a
+  second copy. Two rules covering one request are refused with `Conflict`. A secret shorter
+  than 16 bytes is refused at use.
+- Redirects are followed only for GET and HEAD to `https` on the same host and port inside
+  the same rule, never under a query rule. Answers are scanned for the value and its
+  encodings (refused, or redacted with `egress-redacted=<count>`); every error is scrubbed;
+  nothing is cached; and a use that cannot be logged is not sent.
+- `Secret`'s `Debug` is redacted. It is **not** wiped when dropped: no crate in this
+  crate's dependency graph does that.
+- From the first review (PR 64 rework): the door sends no range request (`range=`,
+  `if_range=`, `Range` and `If-Range` in `headers=` are refused) and withholds a 206 or any
+  answer with `Content-Range`; refuses a `url` with a user name or password and a control
+  character in any header argument; withholds an answer (not HEAD) whose `Content-Length`
+  differs from the bytes collected; finds the value and its base64 (both alphabets, with and
+  without padding) in any percent, JSON or HTML spelling, and withholds a redacted answer it
+  cannot redact exactly; cuts the thread of the URL as the caller wrote it, never the URL
+  with the value; keeps empty query pieces; writes `status=` on every final line after the
+  origin answered; hangs "no egress rule names" from the secret's rule-set thread, and
+  answers an absent secret with `Conflict` and an origin's 404 or 410 with `Refused`, so a
+  composition that catches one is never served a stale fallback; and declares
+  `urn:cap:principal:*`.
+- From the second review (PR 64 rework 2): base64 of the value with other text after or
+  before it (the value starting 0, 1 or 2 bytes into a base64 group) is found by the
+  characters that depend on the value alone, for the value and for Basic credentials in
+  both alphabets; under `echo: redact` the partial character at either end is replaced
+  with it, and an exact encoding is still replaced whole with its padding. Error text is
+  scrubbed again after its backticks are dropped, so a value a backtick split is replaced.
+
+Changed: `HttpRequest`'s `Debug` no longer prints header values, the URL's query or
+userinfo, or the body (it prints the URL by scheme, host, port and path, header names and
+the body's length). The fields are unchanged. Internal: the send path of
+`HttpEndpoint::invoke` is one private function shared by the plain endpoints and the door,
+taking the golden-thread name apart from the URL it sends; the plain endpoints behave as
+before.
+
+New dev-dependency: `ikigai-secret` 0.6.0, for the test that a use grant does not grant
+ikigai-secret's read.
+
 Added egress rules (ledger #5305), step 1 of the egress credential door
 (`docs/egress-credentials.md`): where a secret may be sent. Nothing reads or sends a
 secret yet; step 2 (ledger #3745) builds the door that does.

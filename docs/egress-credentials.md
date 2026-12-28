@@ -1,16 +1,142 @@
 # The egress credential door
 
-Status: step 1 of 2 is built (ledger #5305): the egress rules, in `src/egress.rs`. That is the
-rule atom and its listings, `RuleStore` with an in-memory store, `egress::covers` (the answer
-to "does this rule cover this request"), `egress::widening`, and widening writes approved by a
-second person's own request. The PR 63 rework (2026-12-27) keeps the approval across writes
-that do not widen, cuts cached reads before an approval withdraws its proposal, closes the
-public types (`#[non_exhaustive]`, a `Rule` only from `Rule::from_json`), and states what
-the second-person check proves and what a `RuleStore` must guarantee. Step 2, the door that reads a secret and sends it, is ledger #3745
-and is not built: nothing in this crate reads a secret or sends one. The design was a spike
-(ledger #3751). Brian accepted its thirteen decisions on 2026-12-27, with one change, to
-decision 12 (see "Decisions, as accepted"). `tests/egress_facts.rs` still pins two current
-behaviors the door builds on or has to override.
+Status: **built.** Step 1 (ledger #5305) is the egress rules, in `src/egress.rs`: the rule
+atom and its listings, `RuleStore` with an in-memory store, `egress::covers`,
+`egress::widening`, and widening writes approved by a second person's own request (the PR 63
+rework kept the approval across writes that do not widen, cut cached reads before an approval
+withdraws its proposal, closed the public types, and stated what the second-person check
+proves and what a `RuleStore` must guarantee). Step 2 (ledger #3745) is the door, in
+`src/egress/door.rs`: `urn:http:egress:{method}`, mounted only by
+`egress::door_space(transport, rules, secrets, audit)`, with the `SecretSource` and
+`EgressAudit` seams, over the plain endpoints' send path (extracted from
+`HttpEndpoint::invoke` into `HttpEndpoint::send`, which takes a redirect policy and a cache
+policy). Its tests are `tests/egress_door.rs`, named by the numbers below. The design was a
+spike (ledger #3751). Brian accepted its thirteen decisions on 2026-12-27, with one change, to
+decision 12 (see "Decisions, as accepted"). `tests/egress_facts.rs` still pins two behaviors
+of the plain endpoints that the door overrides.
+
+### Where the build differs from this design
+
+Read on 2026-12-27 against ikigai-core 0.5.19, ikigai-secret 0.6.0 and ikigai-log 0.16.0.
+
+1. **Two covering rules are refused.** The design did not say which rule wins when two cover
+   one request (a bearer and a basic rule both fill `Authorization`, and their `echo` may
+   differ). The door refuses with `Conflict`, naming both rule ids, before the secret is read.
+2. **The 16-byte minimum is checked at use only** (`Conflict`), not when a rule is created:
+   `rule_space` holds no `SecretSource`, and a secret can be rotated after its rule exists.
+3. **An exclusion is checked by the door itself.** `Capability::allows` (core 0.5.19) answers
+   `true` for `urn:cap:secret:use:NAME` even when the capability also holds
+   `urn:cap:secret:use:-NAME`; it only refuses to grant the exclusion scope itself. The door
+   refuses a held exclusion explicitly. (The "use capability" section's claim that the
+   exclusion "keeps working" through `allows` alone does not hold at 0.5.19.)
+4. **When the lines are written.** The `sending` reservation is written after the rule and
+   the net ACL (steps 3 and 4) and before the secret is fetched, so a use that cannot be
+   logged fetches nothing either. A refusal at step 3 or 4 writes one final line and no
+   reservation. A refusal of the arguments (step 1) writes no line, like step 2. If the final
+   line cannot be written after a send, the answer is withheld with `Endpoint`.
+5. **Echoes in headers.** Under `echo: refuse` an echo in any response header withholds the
+   answer. Under `echo: redact` only the body is redacted; an echo in `Content-Type` (the one
+   header a caller sees, as the answer's type) is still refused, and other headers never reach
+   the caller.
+6. **Redirects** also refuse a target carrying a user name or password. Text the shared send
+   path writes (too many redirects, a body-sending method's redirect) reaches the caller with
+   its backticks dropped.
+7. **Arguments.** Every argument must be inline (a stored-content argument is refused,
+   because the door must search it). A caller's `Accept-Encoding` is replaced by `identity`.
+   A call with no reference is `InvalidArgument`. A `SecretSource` error is reported as "the
+   secret store could not be read" and its text dropped.
+8. **Conformance (test 12)** declares GET and HEAD `live`; `ikigai-conformance` 0.16.0 holds
+   `live` to cacheable verbs only and refuses it on a write. The writes are never cached
+   either: every door answer keeps `Always` (test 6).
+9. **The value is not wiped when dropped.** No crate in this crate's dependency graph wipes
+   memory (`zeroize` is not in it), so `Secret` only redacts its `Debug`. `HttpRequest`'s
+   `Debug`, which the door's placed value passes through on its way to the transport, now
+   names the URL without its query or userinfo and the headers by name only.
+10. **Rules are read with `RuleStore::all`** on every use and filtered by secret. That is fine
+    for a few hundred rules; a by-secret read, with a default body, waits for a measurement.
+    **A rule is read once per call:** every redirect hop is judged against the rule read at
+    step 3, so a rule removed or narrowed while a call follows a redirect still covers that
+    call. The next call reads the store again.
+
+The first review of PR 64 (2026-12-27) added these; each has a test in
+`tests/egress_door.rs` named `rework_NN_…`, and test 3 runs over every one of them.
+
+11. **No range requests** (rework 1). The echo scan sees only the part an origin returns, so
+    `range=bytes=0-24` and then `range=bytes=25-200` against an endpoint that echoes the
+    credential would return it in two halves, each too short to recognize. The door does not
+    describe `range` or `if_range`, refuses them as arguments and refuses `Range` and
+    `If-Range` lines in `headers=` (`InvalidArgument`), and withholds any HTTP 206 answer and
+    any answer carrying `Content-Range` (`Conflict`), under `echo: refuse` and
+    `echo: redact` alike.
+12. **The golden thread is the caller's URL** (rework 2). The shared send path takes the
+    thread name apart from the URL it sends. The door passes the URL as the caller wrote it,
+    with the reference, so a write under a query rule cuts
+    `https://…?key=urn:secret:NAME` and a cut listener never hears the placed value.
+13. **Userinfo and control characters** (reworks 3 and 9). A `url` with a user name or
+    password is refused with `InvalidArgument` before the gate, since some HTTP clients turn
+    it into a second `Authorization` header. A control character (tab included) in
+    `accept`, `authorization`, `content_type` or any line of `headers=` is refused with
+    `InvalidArgument`.
+14. **The scan matches every common spelling** (reworks 4 and 2.1). The needles are the raw
+    value, its base64 and a Basic value's credentials, each in the standard and URL-safe
+    alphabets, with and without padding. Base64 of a text of `n` bytes is also matched by the
+    characters that depend on that text alone, `floor(8n / 6)` of them, so base64 of the value
+    with anything after it (`base64(value + "}")`) is found; and the same for the text
+    starting 1 or 2 bytes into a base64 group (the characters from `ceil(8k / 6)` to
+    `floor(8(k + n) / 6)` of the encoding at offset `k`), so base64 of the value with anything
+    before it is found too. Under `echo: redact` the replaced span takes in the character at either
+    end that still holds bits of the value (up to 4), and an exact standalone encoding is
+    replaced whole, padding included. Each needle matches with every character in any of these
+    spellings, mixed freely: itself; its UTF-8 bytes as percent escapes in either case (any
+    subset of characters escaped, `+` for a space); a JSON escape (`\"`, `\\`, `\/`, the short
+    control escapes, `\uXXXX` in either case, surrogate pairs); an HTML character reference
+    (decimal, hex in either case, or `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&sol;`,
+    `&equals;`, `&plus;`, `&percnt;`, `&colon;`, `&num;`, `&quest;`, `&lowbar;`, `&period;`).
+    The same matcher scrubs every error, so a refused redirect whose path spells the value
+    partly percent-encoded is scrubbed too. Error text has its backticks dropped after the
+    replacement and is scrubbed once more, so a value a backtick had split is replaced too.
+    Under `echo: redact`, an answer where an occurrence cannot be replaced exactly (two
+    occurrences overlap, or one is still found after replacing) is withheld with `Conflict`.
+    **Still not detected:** an encoding applied twice (`%2541`, JSON inside a percent-encoded
+    string); HTML character references without the closing semicolon (`&#47` before a letter),
+    named ones in upper case (`&AMP;`, `&QUOT;`), named ones other than those above (`&bsol;`,
+    `&excl;`, `&dollar;`, `&lpar;` and the rest of HTML's named references), and numeric ones
+    with more leading zeros than fit in the ten characters the scan reads between `&` and `;`
+    (`&#00000000047;`); the escapes of programming languages, `\xNN` (Python, JavaScript, C)
+    and `\u{...}` (Rust, JavaScript, Swift); base64 broken across lines (MIME line folding),
+    base32, hex, UTF-16, quoted-printable, any other compression than the refused
+    `Content-Encoding` (a gzip file served as `application/octet-stream`), a change of letter
+    case, a value split by inserted characters, and anything derived from the value (a hash, a
+    signature, a prefix shorter than the whole). An origin that wants to leak the credential
+    can; the scan catches an origin that reflects it.
+15. **A body cut short is withheld** (rework 5). For every method but HEAD, an answer whose
+    `Content-Length` differs from the bytes collected is withheld with `Conflict` (a 304 is
+    exempt: its length is the selected representation's).
+16. **Caught failures are never cached stale** (rework 6). Core caches a fallback that a
+    composition builds over a caught `NotFound`, hung from the failure's threads, unless the
+    failure read something volatile; on a kernel with a clock the door's own clock read makes
+    it volatile, and on one without a clock nothing does. So: "no egress rule names" stays
+    `NotFound` and hangs from `urn:http:egress:rule-set:secret:<name>`, the thread every rule
+    written through the rule endpoints (`egress::rule_space`) for that secret cuts. A host
+    that writes to its `RuleStore` directly, outside the kernel, must cut
+    `urn:http:egress:rule-set:secret:<name>` itself; this matters most on a kernel with no
+    clock, where nothing else makes the cached fallback stale; **a secret absent from the
+    store is `Conflict`** (the design said `NotFound`: no write the kernel sees creates a
+    secret, so there is no thread to hang it from); and **an origin's 404 or 410 is `Refused`** (the plain endpoints'
+    `NotFound`: under a credential a 404 can mean the credential may not see the resource).
+    Core never caches a caller that catches `Conflict` or `Refused`, with or without a clock.
+17. **The final line names the status on an error** (rework 7): `status=` is written
+    whenever the origin answered, including a 401, 403, 404, 429 or 5xx and a refused
+    redirect's 3xx.
+18. **Query bytes** (rework 8). A query placement keeps every other byte of the query as
+    written, empty pieces (`a=1&&b=2`) and a trailing `&` included.
+19. **`urn:cap:principal:*`** is declared on every door action (rework 10), as the rule
+    writes declare it, so the catalog says a principal is needed; the door still checks the
+    principal itself after the use grant.
+20. **A rule judges the request line only** (rework 11): the method, host, port and path.
+    A GET-only rule still lets the caller send `X-HTTP-Method-Override: DELETE` or
+    `X-Original-URL: /admin`, which some servers and proxies obey. The door does not refuse
+    them in this round; whether it should is the owner's decision.
 
 ## The problem
 
@@ -282,7 +408,9 @@ The order matters, because a refusal must not reveal more than the caller is ent
    covers the request, it is `Denied`.
 4. Run the net ACL for the first hop under the caller's capability (`src/lib.rs:876-888`). A
    failure is `Denied`.
-5. Fetch the value from `SecretSource`. An absent secret is `NotFound`.
+5. Fetch the value from `SecretSource`. An absent secret is `NotFound`. (As built it is
+   `Conflict`, so a composition that catches it is never served from the cache; see "Where
+   the build differs", item 16.)
 6. Place it through `auth` or the header and query rules above. A value that does not fit is
    `Conflict` (see below).
 7. Send, follow redirects under the door's policy, and map the status through
@@ -319,7 +447,10 @@ and an answer with any other `Content-Encoding` is refused with `Conflict`, beca
 compressed body cannot be scanned.
 
 **What it looks for.** The raw value, and each encoding of it the door itself produced or an
-origin commonly reflects:
+origin commonly reflects. (As built, each of these is matched in every common spelling, and
+base64 is matched by the characters that depend on the value alone, whatever is encoded
+around it; see "Where the build differs", item 14, for the full list and what is still not
+detected.)
 
 - the raw bytes;
 - `Authorization::credentials()` for Basic, which is base64 of `user:password`
@@ -430,7 +561,7 @@ never the value.
 |---|---|---|
 | `InvalidArgument` | A reference in a position no placement allows, or inside a longer value; two references; a literal credential beside a reference; a non-https `url`; `max_age=`; a malformed or deny-shaped name | "urn:secret:maps-key appears in the path; a secret reference may only be a whole header value or a whole query parameter value" |
 | `Denied` | No use grant for the name; no principal; rules for the secret exist but none covers this method, host, port and path, or none is valid now; the net ACL refuses; a redirect the door's policy refuses; a widening rule write with no second person | "no egress rule lets urn:secret:github-token be sent with POST to api.github.com/repos" |
-| `NotFound` | The caller holds the use grant but no rule names the secret; the secret is absent from the store; `urn:http:egress:rule:id:{id}` does not exist | "no egress rule names urn:secret:github-token" |
+| `NotFound` | The caller holds the use grant but no rule names the secret; `urn:http:egress:rule:id:{id}` does not exist. (As built, a secret absent from the store is `Conflict` and an origin's 404 is `Refused`; see "Where the build differs", item 16.) | "no egress rule names urn:secret:github-token" |
 | `Conflict` | The stored value does not fit the placement (an `AuthError`, non-UTF-8, shorter than 16 bytes); an echo under `echo: refuse`; a compressed answer; a rule write whose `version` is stale, or a create whose id exists | "the request was sent and api.example.com answered HTTP 200, but the answer contains the credential, so it is withheld" |
 | `Endpoint` | The audit seam failed or logging is closed; a body-sending method got a redirect (as today) | "the use of urn:secret:NAME could not be logged, so the request was not sent" |
 | status table | The origin's own status, through `ikigai_http::status` unchanged (`src/status.rs`) | "refused: HTTP 401" |

@@ -199,7 +199,8 @@
 //!
 //! The credential to authenticate with (when one is needed) is itself meant to be
 //! capability-gated — the agent gets "may call host X with credential Y", never the
-//! raw token. Credential lookup and capability-gated injection remain host concerns.
+//! raw token. The egress door ([`egress::door_space`], `urn:http:egress:{method}`) does
+//! that: the caller sends `urn:secret:<name>`, and the door places the value at the wire.
 //! The endpoints already accept headers, body content, range, and authorization
 //! arguments; see their action descriptions.
 //!
@@ -838,12 +839,44 @@ impl Rule<'_> {
 }
 
 /// A single outbound request, as ikigai-http hands it to the host's transport.
-#[derive(Clone, Debug)]
+///
+/// Its `Debug` names the URL by scheme, host, port and path, and the headers by name
+/// only, since a header value, the query or userinfo may hold a credential (the egress
+/// door places secrets in them). The fields are public for the transport to read.
+///
+/// ```
+/// use ikigai_http::{HttpRequest, Method};
+/// let request = HttpRequest {
+///     method: Method::Get,
+///     url: "https://api.example.com/v1?key=an-example-value".into(),
+///     headers: vec![("Authorization".into(), "Bearer an-example-value".into())],
+///     body: Vec::new(),
+/// };
+/// let shown = format!("{request:?}");
+/// assert!(!shown.contains("an-example-value"));
+/// assert!(shown.contains("https://api.example.com/v1") && shown.contains("Authorization"));
+/// ```
+#[derive(Clone)]
 pub struct HttpRequest {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = Url::parse(&self.url)
+            .map(|url| status::url_without_secrets(&url))
+            .unwrap_or_else(|_| "(unparsable)".to_string());
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &url)
+            .field("headers", &names)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
+    }
 }
 
 /// The host transport's reply. The body is consumed once; dropping it stops reads.
@@ -888,6 +921,38 @@ pub trait HttpTransport: Send + Sync {
     async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, String>;
 }
 
+/// How the shared send path ([`HttpEndpoint::send`]) treats a redirect.
+#[derive(Clone, Copy)]
+pub(crate) enum Redirects<'a> {
+    /// The plain endpoints' policy: GET and HEAD follow up to five hops, the ACL runs
+    /// on each, and `Authorization`, `Proxy-Authorization` and `Cookie` are dropped
+    /// once the origin changes. A method that sends a body follows none.
+    Plain,
+    /// The plain policy, with every redirect target judged first: an error refuses the
+    /// hop before anything is sent to it.
+    Judged(&'a (dyn Fn(&Url) -> Result<()> + Send + Sync)),
+}
+
+/// Whether the shared send path lets the kernel keep what it answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caching {
+    /// The plain endpoints' policy: a cacheable read takes its freshness and validators
+    /// from the origin (or `max_age=`), revalidates a stale offer, and caches an
+    /// origin's failure for its `Retry-After`.
+    Plain,
+    /// Nothing is ever cacheable: no freshness, no validator, no conditional request,
+    /// no failure expiry. Every answer keeps `Representation::new`'s `Always`.
+    Never,
+}
+
+/// What the shared send path answers: the representation, and the final hop's status
+/// and headers.
+pub(crate) struct Sent {
+    pub(crate) repr: Representation,
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
 /// One HTTP method bound as a resource, backed by a host [`HttpTransport`].
 pub struct HttpEndpoint {
     method: Method,
@@ -919,57 +984,43 @@ impl HttpEndpoint {
     fn origin_failing(
         &self,
         inv: &Invocation<'_>,
+        caching: Caching,
         thread: &str,
         retry_after: Option<std::time::Duration>,
     ) {
-        if self.method.is_cacheable() {
+        if caching == Caching::Plain && self.method.is_cacheable() {
             inv.depends_on(thread.to_string());
             inv.failure_expires_in(retry_after.unwrap_or(DEFAULT_FAILURE_EXPIRY));
         }
     }
-}
 
-#[async_trait]
-impl Endpoint for HttpEndpoint {
-    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
-        // The target URL is an argument, so one binding serves every URL and the
-        // cache keys on the URL via the request identity.
-        let url_str = inv.inline_str("url")?;
-        let parsed = Url::parse(url_str).map_err(|e| Error::InvalidArgument {
-            name: "url".to_string(),
-            detail: format!("not a URL: {e}"),
-        })?;
-        // The golden thread for this URL (fragment stripped — not sent on the wire):
-        // a cacheable read depends on it; a mutating call cuts it. The thread stays
-        // on the REQUESTED URL even when redirects are followed — the request
-        // identity (and so the cache key) is the URL the caller named.
-        let thread = url_thread(&parsed);
-
-        let body = if self.method.sends_body() {
-            inv.inline_arg("content")
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let mut headers = request_headers(inv);
-        // The ACL judges the URL's authority; a header that names another authority or
-        // reframes the message would send the request somewhere it did not judge.
-        if let Some((name, _)) = headers.iter().find(|(name, _)| {
-            ROUTING_HEADERS
-                .iter()
-                .any(|routing| name.eq_ignore_ascii_case(routing))
-        }) {
-            return Err(Error::InvalidArgument {
-                name: "headers".to_string(),
-                detail: format!(
-                    "`{name}` is set from the URL by the transport and cannot be supplied"
-                ),
-            });
-        }
-
+    /// The send path every endpoint shares: the capability ACL on every hop, the
+    /// redirect loop, the status table and bounded collection. `redirects` and
+    /// `caching` are the two places a caller's contract differs: the plain endpoints
+    /// pass [`Redirects::Plain`] and [`Caching::Plain`] and keep their published
+    /// behavior.
+    // Each argument is one thing a caller decides; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send(
+        &self,
+        inv: &Invocation<'_>,
+        parsed: Url,
+        thread: String,
+        mut headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        redirects: Redirects<'_>,
+        caching: Caching,
+    ) -> Result<Sent> {
+        // `thread` is the golden thread for the URL the caller named (fragment
+        // stripped): a cacheable read depends on it; a mutating call cuts it. It stays on
+        // the REQUESTED URL even when redirects are followed, since the request identity
+        // (and so the cache key) is that URL. It is passed apart from `parsed`, the URL
+        // that is sent, because the two differ when a caller's URL is rewritten before
+        // it is sent (the egress door places a secret in the query): a cut listener
+        // hears the thread name, so it must never be built from the sent URL.
         // Only an endpoint-generated condition can validate the offered body.
-        let conditional = self.method.is_cacheable()
+        let conditional = caching == Caching::Plain
+            && self.method.is_cacheable()
             && inv.stale().is_some_and(|stale| {
                 let validator = &stale.validator;
                 headers.retain(|(name, _)| {
@@ -1041,7 +1092,7 @@ impl Endpoint for HttpEndpoint {
                 // `Timeout` when the transport gave up waiting (a wait on the origin, not a
                 // bound of ours), else `Unavailable` (DNS, refused, TLS, dropped).
                 .map_err(|e| {
-                    self.origin_failing(inv, &thread, None);
+                    self.origin_failing(inv, caching, &thread, None);
                     status::transport_error(&e, &target, format!("http transport: {e}"))
                 })?;
 
@@ -1077,6 +1128,9 @@ impl Endpoint for HttpEndpoint {
                 .join(location)
                 .map_err(|e| Error::Endpoint(format!("invalid redirect Location: {e}")))?;
             current.set_fragment(None);
+            if let Redirects::Judged(judge) = redirects {
+                judge(&current)?;
+            }
             if current.origin() != parsed.origin() {
                 // Mutate the shared list so credentials stay stripped even if
                 // a later redirect returns to the original origin.
@@ -1086,6 +1140,16 @@ impl Endpoint for HttpEndpoint {
                         .any(|credential| name.eq_ignore_ascii_case(credential))
                 });
             }
+        };
+
+        // The final hop's status and headers go back beside the answer, for a caller
+        // that judges more than the representation carries (the egress door scans them).
+        let status = response.status;
+        let answered = response.headers.clone();
+        let sent = move |repr: Representation| Sent {
+            repr,
+            status,
+            headers: answered,
         };
 
         if response.status == 304 && conditional {
@@ -1114,7 +1178,7 @@ impl Endpoint for HttpEndpoint {
             if updated.last_modified.is_some() {
                 validator.last_modified = updated.last_modified;
             }
-            return Ok(repr.validated_by(validator));
+            return Ok(sent(repr.validated_by(validator)));
         }
 
         // A 304 carries no content to serve or cache. Preserve the status in the
@@ -1126,10 +1190,10 @@ impl Endpoint for HttpEndpoint {
             } else {
                 content_type(&response)
             };
-            return Ok(Representation::new(
+            return Ok(sent(Representation::new(
                 repr_type.with_param("http-status", "304"),
                 Vec::new(),
-            ));
+            )));
         }
 
         // HEAD answers *existence*, per the `ikigai-fs` convention: a `"true"`/`"false"` text
@@ -1146,12 +1210,15 @@ impl Endpoint for HttpEndpoint {
                     b"false".to_vec()
                 },
             );
-            return Ok(with_freshness(
+            if caching == Caching::Never {
+                return Ok(sent(repr));
+            }
+            return Ok(sent(with_freshness(
                 with_validator(repr, response_validator(&response)),
                 window,
                 inv,
                 &thread,
-            ));
+            )));
         }
 
         // Every other method returns a representation on success and a **typed error** on a
@@ -1168,7 +1235,7 @@ impl Endpoint for HttpEndpoint {
                 let retry_after = response
                     .header("retry-after")
                     .and_then(|value| status::retry_after(value, inv.operational_now()));
-                self.origin_failing(inv, &thread, retry_after);
+                self.origin_failing(inv, caching, &thread, retry_after);
             }
             return Err(err);
         }
@@ -1188,15 +1255,65 @@ impl Endpoint for HttpEndpoint {
         let validator = response_validator(&response);
         let bytes = response.body.collect(self.max_response_bytes).await?;
         let repr = Representation::new(repr_type, bytes);
-        if self.method.is_cacheable() {
-            return Ok(with_freshness(
+        if caching == Caching::Plain && self.method.is_cacheable() {
+            return Ok(sent(with_freshness(
                 with_validator(repr, validator),
                 window,
                 inv,
                 &thread,
-            ));
+            )));
         }
-        Ok(repr)
+        Ok(sent(repr))
+    }
+}
+
+#[async_trait]
+impl Endpoint for HttpEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // The target URL is an argument, so one binding serves every URL and the
+        // cache keys on the URL via the request identity.
+        let url_str = inv.inline_str("url")?;
+        let parsed = Url::parse(url_str).map_err(|e| Error::InvalidArgument {
+            name: "url".to_string(),
+            detail: format!("not a URL: {e}"),
+        })?;
+
+        let body = if self.method.sends_body() {
+            inv.inline_arg("content")
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let headers = request_headers(inv);
+        // The ACL judges the URL's authority; a header that names another authority or
+        // reframes the message would send the request somewhere it did not judge.
+        if let Some((name, _)) = headers.iter().find(|(name, _)| {
+            ROUTING_HEADERS
+                .iter()
+                .any(|routing| name.eq_ignore_ascii_case(routing))
+        }) {
+            return Err(Error::InvalidArgument {
+                name: "headers".to_string(),
+                detail: format!(
+                    "`{name}` is set from the URL by the transport and cannot be supplied"
+                ),
+            });
+        }
+
+        let thread = url_thread(&parsed);
+        Ok(self
+            .send(
+                inv,
+                parsed,
+                thread,
+                headers,
+                body,
+                Redirects::Plain,
+                Caching::Plain,
+            )
+            .await?
+            .repr)
     }
 
     fn name(&self) -> &str {
@@ -1423,7 +1540,7 @@ fn kernel_cut_iri() -> Iri {
 /// The golden-thread name for a URL: the URL with any fragment removed (a fragment
 /// is client-side only and never reaches the server, so two URLs differing only by
 /// fragment dereference the same resource).
-fn url_thread(url: &Url) -> String {
+pub(crate) fn url_thread(url: &Url) -> String {
     let mut u = url.clone();
     u.set_fragment(None);
     u.to_string()

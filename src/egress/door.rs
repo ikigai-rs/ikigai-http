@@ -1,0 +1,1701 @@
+//! The egress door (ledger #3745, step 2 of `docs/egress-credentials.md`): a caller
+//! sends `urn:secret:<name>` where a credential goes, and the door puts the real value
+//! on the request at the wire.
+//!
+//! One endpoint per method, `urn:http:egress:{method}` (`get`, `head`, `post`, `put`,
+//! `patch`, `delete`, `propfind`, `report`), each resolved with its method's verb as the
+//! plain `urn:http:*` endpoint is. Mount them with [`door_space`], which takes all three
+//! host seams: a [`RuleStore`], a [`SecretSource`] and an [`EgressAudit`]. There is no
+//! way to mount the door without them, and [`crate::space`] mounts none of it.
+//!
+//! ## Order of checks
+//!
+//! 1. The arguments are parsed and the single reference found ([`Error::InvalidArgument`]):
+//!    it is the whole `authorization=` value, a whole header value in `headers=`, or a
+//!    whole query parameter value (after percent-decoding) of an `https` `url`. Every
+//!    argument is searched for `urn:secret:`, so a reference anywhere else, a second
+//!    reference, a literal credential in the same position, `max_age=`, and a URL that is
+//!    not `https` are refused here.
+//! 2. `urn:cap:secret:use:<name>` (an exclusion `urn:cap:secret:use:-<name>` refuses it)
+//!    and a principal, before the rule store or the secret source is consulted
+//!    ([`Error::Denied`]). A caller without the grant gets the same answer whether or not
+//!    the secret or a rule exists.
+//! 3. The rules: none names the secret, [`Error::NotFound`]; none covers this request,
+//!    [`Error::Denied`]; two or more cover it, [`Error::Conflict`] (two rules could place
+//!    the value differently or treat an echo differently, so the door refuses rather than
+//!    choose).
+//! 4. The net ACL for the first hop, under the caller's capability ([`Error::Denied`]).
+//! 5. The `sending` line is written through [`EgressAudit`]. If it cannot be, nothing is
+//!    fetched or sent ([`Error::Endpoint`]).
+//! 6. The value is fetched from [`SecretSource`] (absent: [`Error::Conflict`], which no
+//!    composition's cache keeps; see items 14 and 16 of "Where the build differs" in
+//!    `docs/egress-credentials.md`) and placed
+//!    through [`auth::bearer`] or [`auth::basic`], as a header value, or percent-encoded
+//!    into its query parameter. A value that does not fit, is not UTF-8 or is shorter than
+//!    [`MIN_SECRET_BYTES`] is [`Error::Conflict`].
+//! 7. The request is sent through the plain endpoints' own send path, under the door's
+//!    redirect policy, with nothing cacheable.
+//! 8. The answer's headers and body are scanned for the value and its encodings, then the
+//!    final use line is written and the answer returned.
+//!
+//! Every error the door returns passes through the same scrubber, which replaces the
+//! value and each encoding of it with `[redacted urn:secret:<name>]`.
+//!
+//! ## What is never cached
+//!
+//! Every answer and every failure keeps [`Representation::new`]'s `Always` expiry: the
+//! kernel serves no hit, so every use reaches the wire and writes its line.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ikigai_core::{
+    ArgRef, ArgSpec, Description, Endpoint, EndpointSpace, Error, Exact, Expiry, FailureClass,
+    Invocation, Representation, Result,
+};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use url::Url;
+
+use super::{covers, is_secret_name, Echo, Placement, Position, Rule, RuleStore, Uncovered, Use};
+use crate::{
+    auth, net_allows_port, request_headers, Caching, HttpEndpoint, HttpTransport, Method,
+    Redirects, DEFAULT_MAX_RESPONSE_BYTES, ROUTING_HEADERS,
+};
+
+/// The prefix of the use scope: `urn:cap:secret:use:<name>` lets a caller have the door
+/// place the secret `<name>`. It never returns the bytes, and it is independent of
+/// ikigai-secret's `urn:cap:secret:read:<name>`.
+pub const USE_SCOPE_PREFIX: &str = "urn:cap:secret:use:";
+
+/// The shortest secret the door sends, in bytes (decision 8). Below it a substring
+/// search for echoes gives false positives.
+pub const MIN_SECRET_BYTES: usize = 16;
+
+const SECRET_PREFIX: &str = "urn:secret:";
+const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+
+/// The characters a query placement escapes: everything but RFC 3986's unreserved set.
+const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// The door's IRI for `method`: `urn:http:egress:get` and so on.
+///
+/// ```
+/// use ikigai_http::{egress::door_iri, Method};
+/// assert_eq!(door_iri(Method::Get), "urn:http:egress:get");
+/// assert_eq!(door_iri(Method::Propfind), "urn:http:egress:propfind");
+/// ```
+pub fn door_iri(method: Method) -> String {
+    format!("urn:http:egress:{}", method.as_str().to_ascii_lowercase())
+}
+
+/// The door's id for `method`: `http-egress-get` and so on.
+pub fn door_id(method: Method) -> String {
+    format!("http-egress-{}", method.as_str().to_ascii_lowercase())
+}
+
+// ---------------------------------------------------------------------------------
+// The seams
+// ---------------------------------------------------------------------------------
+
+/// A secret's bytes, as a [`SecretSource`] hands them to the door.
+///
+/// Its `Debug` is `Secret(<redacted>)` and it has no `Display` and no `Clone`, so the
+/// value cannot reach a `Debug` or a log line through it. Nothing outside this crate
+/// can read it back.
+///
+/// **It is not wiped when dropped.** No crate in this crate's dependency graph wipes
+/// memory (`zeroize` is not in it), and writing a wipe here would be a second, unvetted
+/// copy of one. The value, and the header or URL text the door places it in, stay in
+/// freed memory until the allocator reuses it.
+///
+/// ```
+/// let secret = ikigai_http::egress::Secret::new(b"an example secret value".to_vec());
+/// assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+/// ```
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// Wrap a secret's bytes.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Secret(bytes)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for Secret {
+    fn from(bytes: Vec<u8>) -> Self {
+        Secret(bytes)
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Where the door reads a secret's value: the host's seam. A host adapts it to
+/// `ikigai_secret::Backend::get`. The caller never reaches it, and the door calls it
+/// only after every check has passed and the use line is reserved.
+///
+/// An error from `get` is reported as "the secret store could not be read" and its text
+/// is dropped, since the door cannot know what it holds.
+pub trait SecretSource: Send + Sync {
+    /// The secret named `name` (without `urn:secret:`), or `None` when it is absent.
+    fn get(&self, name: &str) -> Result<Option<Secret>>;
+}
+
+/// What a use line says happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// The reservation written before the value is fetched and the request sent. A line
+    /// with no final line after it is evidence that a use happened and did not finish.
+    Sending,
+    /// The answer was served as the origin sent it.
+    Ok,
+    /// The answer was served with the echoed value redacted (`echo: redact`).
+    Redacted,
+    /// The door refused or failed, with the error's kind (`Error::kind`, such as
+    /// `denied`, `not-found` or `conflict`).
+    Refused(&'static str),
+}
+
+impl Outcome {
+    /// The outcome's token: `sending`, `ok`, `redacted`, or the error's kind.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Outcome::Sending => "sending",
+            Outcome::Ok => "ok",
+            Outcome::Redacted => "redacted",
+            Outcome::Refused(kind) => kind,
+        }
+    }
+}
+
+/// One use line: everything the door says about a use, and nothing else. There is no
+/// field for the value, a header, the query or the body, so a line cannot carry them.
+///
+/// `Display` writes the line without its time, which the log adds:
+///
+/// ```text
+/// log:EgressUse urn:secret:github-token principal=urn:agent:triage rule=urn:http:egress:rule:id:github-api-read method=GET host=api.github.com path=/repos/ikigai-rs/ikigai-http/issues outcome=ok status=200
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UseLine {
+    /// The reference, `urn:secret:<name>`.
+    pub secret: String,
+    /// The caller's principal.
+    pub principal: String,
+    /// The covering rule's IRI, once one is found.
+    pub rule: Option<String>,
+    /// The request's method.
+    pub method: Method,
+    /// The requested host, as the URL names it.
+    pub host: String,
+    /// The requested path, without its query or fragment.
+    pub path: String,
+    /// What happened.
+    pub outcome: Outcome,
+    /// The origin's status, when one was answered and the door knows it.
+    pub status: Option<u16>,
+}
+
+/// The log class a use line is written as. A host declares it `rdfs:subClassOf` a log
+/// class of its log's vocabulary.
+pub const USE_LINE_CLASS: &str = "log:EgressUse";
+
+impl fmt::Display for UseLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{USE_LINE_CLASS} {} principal={} rule={} method={} host={} path={} outcome={}",
+            self.secret,
+            self.principal,
+            self.rule.as_deref().unwrap_or("none"),
+            self.method.as_str(),
+            self.host,
+            self.path,
+            self.outcome.token(),
+        )?;
+        if let Some(status) = self.status {
+            write!(f, " status={status}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Where the door writes its use lines: the host's seam. A host adapts it to
+/// ikigai-log's `LogHandle::write`, and must answer an error when the log cannot take
+/// the line, including when `LogHandle::write` answers `Ok(None)` because no segment is
+/// open. Logging is required: when the `sending` line cannot be written, nothing is
+/// fetched or sent.
+pub trait EgressAudit: Send + Sync {
+    /// Write one line.
+    fn write(&self, line: &UseLine) -> Result<()>;
+}
+
+// ---------------------------------------------------------------------------------
+// Mounting
+// ---------------------------------------------------------------------------------
+
+struct Seams {
+    transport: Arc<dyn HttpTransport>,
+    rules: Arc<dyn RuleStore>,
+    secrets: Arc<dyn SecretSource>,
+    audit: Arc<dyn EgressAudit>,
+    max_response_bytes: usize,
+}
+
+/// The eight door endpoints, `urn:http:egress:get` to `urn:http:egress:report`, over
+/// the host's transport and its three seams. Mount it beside [`crate::space`] and
+/// [`super::rule_space`] (usually over the same `RuleStore`); the IRIs do not overlap.
+/// Responses use the 8 MiB default limit; [`door_space_with`] sets another.
+///
+/// A complete host (the same example is in README.md):
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+///
+/// use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Request, Result, Verb};
+/// use ikigai_http::egress::{
+///     door_space, Approval, EgressAudit, MemoryRuleStore, Rule, RuleStore, Secret, SecretSource,
+///     UseLine,
+/// };
+/// use ikigai_http::{HttpRequest, HttpResponse, HttpTransport};
+///
+/// // 1. The secret source. A real host adapts `ikigai_secret::Backend::get`; this one holds
+/// //    one value, which the door alone ever reads.
+/// struct Keystore;
+/// impl SecretSource for Keystore {
+///     fn get(&self, name: &str) -> Result<Option<Secret>> {
+///         Ok((name == "github-token").then(|| Secret::new(b"an-example-token-value".to_vec())))
+///     }
+/// }
+///
+/// // 2. The audit. A real host adapts ikigai-log's `LogHandle::write` and answers an error
+/// //    when it answers `Ok(None)` (no segment open): then nothing is sent.
+/// #[derive(Default)]
+/// struct Log(Mutex<Vec<String>>);
+/// impl EgressAudit for Log {
+///     fn write(&self, line: &UseLine) -> Result<()> {
+///         self.0.lock().map_err(|_| Error::Unavailable("log".into()))?.push(line.to_string());
+///         Ok(())
+///     }
+/// }
+///
+/// // 3. The transport: the host's HTTP client, which never follows redirects itself.
+/// struct Client;
+/// #[async_trait::async_trait]
+/// impl HttpTransport for Client {
+///     async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, String> {
+///         // The value is on the request here, and only here.
+///         assert_eq!(request.headers.iter().find(|(k, _)| k == "Authorization").unwrap().1,
+///                    "Bearer an-example-token-value");
+///         Ok(HttpResponse { status: 200, headers: vec![], body: b"[]".to_vec().into() })
+///     }
+/// }
+///
+/// // The rules: the same store a host mounts `egress::rule_space` over, so rule edits
+/// // (approved by a second person) take effect on the next use.
+/// let rules = Arc::new(MemoryRuleStore::new());
+/// rules.put(
+///     Rule::from_json(br#"{"id": "github-api-read", "secret": "urn:secret:github-token",
+///         "placement": {"authorization": "bearer"}, "host": "api.github.com",
+///         "methods": ["GET", "HEAD"], "path": "/repos/ikigai-rs"}"#).unwrap(),
+///     None, "urn:agent:brian", Approval::SingleOperator,
+/// ).unwrap();
+///
+/// // All three seams, or no door.
+/// let log = Arc::new(Log::default());
+/// let kernel = Kernel::new(Arc::new(door_space(Arc::new(Client), rules, Arc::new(Keystore), log.clone())));
+///
+/// // The agent holds a use grant, a net grant and a principal; never the value.
+/// let agent = Capability::scoped([
+///     "urn:cap:secret:use:github-token",
+///     "urn:cap:net:api.github.com",
+/// ])
+/// .with_principal("urn:agent:triage")
+/// .unwrap();
+/// let get = Request::new(Verb::Source, Iri::parse("urn:http:egress:get").unwrap())
+///     .with_arg("url", ArgRef::Inline(b"https://api.github.com/repos/ikigai-rs/ikigai-http/issues".to_vec()))
+///     .with_arg("authorization", ArgRef::Inline(b"urn:secret:github-token".to_vec()));
+/// let answer = futures::executor::block_on(kernel.issue(get, &agent)).unwrap();
+/// assert_eq!(answer.bytes, b"[]");
+///
+/// // One reservation and one final line, with no value in either.
+/// let lines = log.0.lock().unwrap();
+/// assert_eq!(lines.len(), 2);
+/// assert!(lines[1].ends_with("outcome=ok status=200"));
+/// ```
+pub fn door_space(
+    transport: Arc<dyn HttpTransport>,
+    rules: Arc<dyn RuleStore>,
+    secrets: Arc<dyn SecretSource>,
+    audit: Arc<dyn EgressAudit>,
+) -> EndpointSpace {
+    door_space_with(transport, rules, secrets, audit, DEFAULT_MAX_RESPONSE_BYTES)
+}
+
+/// [`door_space`] with the host's response-body limit in bytes. A larger answer is
+/// refused with `OverBudget`, never cut short and served.
+pub fn door_space_with(
+    transport: Arc<dyn HttpTransport>,
+    rules: Arc<dyn RuleStore>,
+    secrets: Arc<dyn SecretSource>,
+    audit: Arc<dyn EgressAudit>,
+    max_response_bytes: usize,
+) -> EndpointSpace {
+    let seams = Arc::new(Seams {
+        transport,
+        rules,
+        secrets,
+        audit,
+        max_response_bytes,
+    });
+    Method::ALL
+        .into_iter()
+        .fold(EndpointSpace::new(), |space, method| {
+            space.bind(
+                Exact::new(door_iri(method)),
+                Door {
+                    method,
+                    seams: seams.clone(),
+                },
+            )
+        })
+}
+
+struct Door {
+    method: Method,
+    seams: Arc<Seams>,
+}
+
+/// The host's transport, keeping the last status the origin answered, so the final use
+/// line names it when the send path turns that status into an error.
+struct Answered {
+    inner: Arc<dyn HttpTransport>,
+    status: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl HttpTransport for Answered {
+    async fn send(
+        &self,
+        request: crate::HttpRequest,
+    ) -> std::result::Result<crate::HttpResponse, String> {
+        let answer = self.inner.send(request).await;
+        if let Ok(response) = &answer {
+            self.status
+                .store(u32::from(response.status), Ordering::SeqCst);
+        }
+        answer
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Step 1: the arguments
+// ---------------------------------------------------------------------------------
+
+/// Where the request put the reference, owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Found {
+    Authorization,
+    Header(String),
+    Query(String),
+}
+
+impl Found {
+    fn position(&self) -> Position<'_> {
+        match self {
+            Found::Authorization => Position::Authorization,
+            Found::Header(name) => Position::Header(name),
+            Found::Query(param) => Position::Query(param),
+        }
+    }
+}
+
+struct Parsed {
+    name: String,
+    found: Found,
+    url: Url,
+    host: String,
+    port: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Parsed {
+    fn reference(&self) -> String {
+        format!("{SECRET_PREFIX}{}", self.name)
+    }
+}
+
+/// Why the door sends no range request: each part of an echo would be too short to
+/// recognize, so two parts could carry the credential out in halves.
+const NO_RANGES: &str = "the egress door does not send a range request, because each part of \
+     an answer could carry part of the credential past the scan";
+
+/// The arguments the door turns into request headers.
+const HEADER_ARGS: [&str; 4] = ["accept", "authorization", "content_type", "headers"];
+
+const WHERE_A_REFERENCE_GOES: &str = "a secret reference may only be the whole authorization \
+     value, a whole header value in headers, or a whole query parameter value";
+
+fn invalid(name: &str, detail: impl Into<String>) -> Error {
+    Error::InvalidArgument {
+        name: name.to_string(),
+        detail: detail.into(),
+    }
+}
+
+/// How many times `urn:secret:` appears in `text`, ignoring ASCII case.
+fn mentions(text: &str) -> usize {
+    text.to_ascii_lowercase().matches(SECRET_PREFIX).count()
+}
+
+/// A URL's text with every escape decoded, so an escaped reference is seen too.
+fn decoded(text: &str) -> String {
+    percent_decode_str(text).decode_utf8_lossy().into_owned()
+}
+
+/// The name in a whole-value reference, if `value` is one.
+fn whole_reference(value: &str) -> Option<&str> {
+    value.strip_prefix(SECRET_PREFIX)
+}
+
+/// The query's pairs as written: (raw name, raw value or `None` for a bare name).
+fn raw_pairs(query: &str) -> Vec<(&str, Option<&str>)> {
+    query
+        .split('&')
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| match piece.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (piece, None),
+        })
+        .collect()
+}
+
+fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
+    let request = inv.request;
+    if request.args.contains_key("max_age") {
+        return Err(invalid(
+            "max_age",
+            "the egress door never caches an answer, so it takes no max_age",
+        ));
+    }
+    for arg in ["range", "if_range"] {
+        if request.args.contains_key(arg) {
+            return Err(invalid(arg, NO_RANGES));
+        }
+    }
+    // Every argument is searched, so each must be readable here.
+    let mut texts: Vec<(&str, String)> = Vec::new();
+    for (name, arg) in &request.args {
+        let ArgRef::Inline(bytes) = arg else {
+            return Err(invalid(
+                name,
+                "the egress door takes only inline arguments, so it can search each one for \
+                 a secret reference",
+            ));
+        };
+        texts.push((name.as_str(), String::from_utf8_lossy(bytes).into_owned()));
+    }
+
+    let url_text = inv.inline_str("url")?;
+    let url = Url::parse(url_text).map_err(|e| invalid("url", format!("not a URL: {e}")))?;
+    if url.scheme() != "https" {
+        return Err(invalid(
+            "url",
+            format!(
+                "a secret is sent only over https, and this URL's scheme is {}",
+                url.scheme()
+            ),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(
+            "url",
+            "the url carries a user name or password, which some HTTP clients send as a \
+             second Authorization header; name the host alone",
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| invalid("url", "the URL has no host"))?
+        .to_string();
+    // A control character in a header could end the header and start another.
+    for arg in HEADER_ARGS {
+        if let Ok(text) = inv.inline_str(arg) {
+            let lines: Vec<&str> = if arg == "headers" {
+                text.lines().collect()
+            } else {
+                vec![text]
+            };
+            if lines.iter().any(|line| line.chars().any(char::is_control)) {
+                return Err(invalid(
+                    arg,
+                    format!(
+                        "the {arg} argument holds a control character, which a header cannot \
+                         carry"
+                    ),
+                ));
+            }
+        }
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    // The candidates: references in a position a placement can name.
+    let mut found: Vec<(String, Found)> = Vec::new();
+    if let Some(name) = inv
+        .inline_str("authorization")
+        .ok()
+        .and_then(whole_reference)
+    {
+        found.push((name.to_string(), Found::Authorization));
+    }
+    if let Ok(block) = inv.inline_str("headers") {
+        for line in block.lines() {
+            if let Some((header, value)) = line.split_once(':') {
+                if let Some(name) = whole_reference(value.trim()) {
+                    found.push((name.to_string(), Found::Header(header.trim().to_string())));
+                }
+            }
+        }
+    }
+    let query = url.query().unwrap_or("");
+    for (param, value) in raw_pairs(query) {
+        if let Some(value) = value {
+            if let Some(name) = whole_reference(&decoded(value)) {
+                found.push((name.to_string(), Found::Query(decoded(param))));
+            }
+        }
+    }
+
+    // Every mention of `urn:secret:` must be one of the candidates.
+    let mut elsewhere: Option<(&str, String)> = None;
+    for (arg, text) in &texts {
+        let count = if *arg == "url" {
+            mentions(&decoded(text))
+        } else {
+            mentions(text)
+        };
+        if count == 0 {
+            continue;
+        }
+        let accepted = found
+            .iter()
+            .filter(|(_, f)| match f {
+                Found::Authorization => *arg == "authorization",
+                Found::Header(_) => *arg == "headers",
+                Found::Query(_) => *arg == "url",
+            })
+            .count();
+        if count > accepted && elsewhere.is_none() {
+            elsewhere = Some((
+                arg,
+                if *arg == "url" {
+                    let part = if mentions(&decoded(url.path())) > 0 {
+                        "the path of the url"
+                    } else if mentions(&decoded(url.fragment().unwrap_or(""))) > 0 {
+                        "the fragment of the url"
+                    } else if mentions(&decoded(query)) > 0 {
+                        "the url's query, inside a longer value or a parameter name"
+                    } else {
+                        "the url, outside its query"
+                    };
+                    part.to_string()
+                } else if *arg == "authorization" || *arg == "headers" {
+                    format!("the {arg} argument, inside a longer value")
+                } else {
+                    format!("the {arg} argument")
+                },
+            ));
+        }
+    }
+    if let Some((arg, place)) = elsewhere {
+        return Err(invalid(
+            arg,
+            format!("a secret reference appears in {place}; {WHERE_A_REFERENCE_GOES}"),
+        ));
+    }
+    let (name, found) = match found.len() {
+        0 => {
+            return Err(invalid(
+                "url",
+                format!("the call names no secret reference; {WHERE_A_REFERENCE_GOES}"),
+            ))
+        }
+        1 => found.pop().expect("one"),
+        n => {
+            return Err(invalid(
+                "url",
+                format!("the call names {n} secret references; one call uses one secret"),
+            ))
+        }
+    };
+    if !is_secret_name(&name) {
+        return Err(invalid(
+            "url",
+            "the secret reference does not name a valid secret; a name is 1 to 128 letters, \
+             digits, dots, underscores and hyphens, and does not start with a hyphen",
+        ));
+    }
+
+    let mut headers = request_headers(inv);
+    if let Some((header, _)) = headers.iter().find(|(header, _)| {
+        header.eq_ignore_ascii_case("range") || header.eq_ignore_ascii_case("if-range")
+    }) {
+        return Err(invalid("headers", format!("{NO_RANGES} ({header})")));
+    }
+    if let Some((header, _)) = headers.iter().find(|(header, _)| {
+        ROUTING_HEADERS
+            .iter()
+            .any(|routing| header.eq_ignore_ascii_case(routing))
+    }) {
+        return Err(invalid(
+            "headers",
+            format!("{header} is set from the URL by the transport and cannot be supplied"),
+        ));
+    }
+    // A literal credential in the position the reference fills would be sent beside it.
+    let reference = format!("{SECRET_PREFIX}{name}");
+    let clash = match &found {
+        Found::Authorization => headers
+            .iter()
+            .any(|(h, v)| h.eq_ignore_ascii_case("authorization") && v != &reference),
+        Found::Header(target) => {
+            headers
+                .iter()
+                .filter(|(h, _)| h.eq_ignore_ascii_case(target))
+                .count()
+                > 1
+        }
+        Found::Query(target) => {
+            raw_pairs(query)
+                .iter()
+                .filter(|(param, _)| decoded(param) == *target)
+                .count()
+                > 1
+        }
+    };
+    if clash {
+        return Err(invalid(
+            "headers",
+            "a second value is given in the position the secret reference fills; the door \
+             sends the secret alone there",
+        ));
+    }
+    // The door scans the answer, so it asks for one it can read.
+    headers.retain(|(h, _)| !h.eq_ignore_ascii_case("accept-encoding"));
+    headers.push(("Accept-Encoding".into(), "identity".into()));
+
+    let body = if method.sends_body() {
+        inv.inline_arg("content")
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(Parsed {
+        name,
+        found,
+        url,
+        host,
+        port,
+        headers,
+        body,
+    })
+}
+
+// ---------------------------------------------------------------------------------
+// The scrubber
+// ---------------------------------------------------------------------------------
+
+/// The value and each encoding of it the door looks for, each matched in any spelling
+/// (see [`spelled_at`]), and the bytes a spelling of one can start with. Its `Debug`
+/// redacts.
+struct Needles(Vec<Needle>, [bool; 256]);
+
+/// One text the door looks for. A run of base64 characters that depend on the value
+/// alone is matched without the characters at either end that share bits with the text
+/// around it; `lead` and `tail` say whether such a character exists, and a span found
+/// takes it in, so a redaction leaves none of the value's bits.
+struct Needle {
+    text: String,
+    lead: bool,
+    tail: bool,
+}
+
+impl Default for Needles {
+    fn default() -> Self {
+        Needles(Vec::new(), [false; 256])
+    }
+}
+
+impl fmt::Debug for Needles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Needles(<{} redacted>)", self.0.len())
+    }
+}
+
+/// An answer the door cannot redact exactly: two occurrences overlap, or one is still
+/// found after the replacement.
+struct Inexact;
+
+/// Both base64 alphabets, for the characters a base64 needle's span takes in.
+const BASE64_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_";
+
+impl Needles {
+    /// The raw value, and for the value and a Basic value's credentials (`user:password`)
+    /// in the standard and URL-safe alphabets:
+    ///
+    /// - the exact encoding, with and without padding, so a standalone one is replaced
+    ///   whole;
+    /// - the characters that depend on the text alone, with the text starting 0, 1 or 2
+    ///   bytes into a base64 group: for `n` bytes at offset `k`, from `ceil(8k / 6)` to
+    ///   `floor(8 (k + n) / 6)` of the encoding of `k` bytes and the text. These are
+    ///   found whatever comes before or after the text in what was encoded.
+    fn of(value: &str, basic: Option<&auth::Authorization>) -> Self {
+        let plain = |text: String| Needle {
+            text,
+            lead: false,
+            tail: false,
+        };
+        let mut all: Vec<Needle> = vec![plain(value.to_string())];
+        let mut texts = vec![value.as_bytes().to_vec()];
+        if let Some(credentials) =
+            basic.and_then(|auth| crate::base64::decode(auth.credentials()).ok())
+        {
+            texts.push(credentials);
+        }
+        let url_safe = |form: &str| form.replace('+', "-").replace('/', "_");
+        for text in &texts {
+            let padded = crate::base64::encode(text);
+            for form in [url_safe(&padded), padded] {
+                all.push(plain(form.trim_end_matches('=').to_string()));
+                all.push(plain(form));
+            }
+            let n = text.len();
+            for k in 0..3 {
+                let mut shifted = vec![0u8; k];
+                shifted.extend_from_slice(text);
+                let encoded = crate::base64::encode(&shifted);
+                let (from, to) = ((8 * k).div_ceil(6), 8 * (k + n) / 6);
+                if from >= to {
+                    continue;
+                }
+                let run = &encoded[from..to];
+                for form in [url_safe(run), run.to_string()] {
+                    all.push(Needle {
+                        text: form,
+                        lead: (8 * k) % 6 != 0,
+                        tail: (8 * (k + n)) % 6 != 0,
+                    });
+                }
+            }
+        }
+        all.retain(|n| !n.text.is_empty());
+        all.sort_by(|a, b| {
+            b.text
+                .len()
+                .cmp(&a.text.len())
+                .then_with(|| a.text.cmp(&b.text))
+                .then_with(|| (b.lead, b.tail).cmp(&(a.lead, a.tail)))
+        });
+        all.dedup_by(|b, a| a.text == b.text);
+        // Every spelling starts with the first character's first byte, a percent sign, a
+        // backslash, an ampersand, or a plus sign for a space.
+        let mut starts = [false; 256];
+        for &byte in b"%\\&+" {
+            starts[usize::from(byte)] = true;
+        }
+        for needle in &all {
+            starts[usize::from(needle.text.as_bytes()[0])] = true;
+        }
+        Needles(all, starts)
+    }
+
+    /// The span of the longest needle spelled at `start`, if one is, taking in the
+    /// partial base64 characters at either end.
+    fn at(&self, haystack: &[u8], start: usize) -> Option<(usize, usize)> {
+        if !self.1[usize::from(haystack[start])] {
+            return None;
+        }
+        self.0
+            .iter()
+            .filter_map(|needle| {
+                let end = spelled_at(haystack, start, &needle.text)?;
+                let from = if needle.lead {
+                    base64_char_before(haystack, start).unwrap_or(start)
+                } else {
+                    start
+                };
+                let to = if needle.tail {
+                    base64_char_after(haystack, end).unwrap_or(end)
+                } else {
+                    end
+                };
+                Some((from, to))
+            })
+            .max_by_key(|&(from, to)| (to - from, std::cmp::Reverse(from)))
+    }
+
+    fn found_in(&self, haystack: &[u8]) -> bool {
+        (0..haystack.len()).any(|start| self.at(haystack, start).is_some())
+    }
+
+    /// Every occurrence, as `(start, end)`, the longest at each start, in order of start
+    /// and the longer first.
+    fn spans(&self, haystack: &[u8]) -> Vec<(usize, usize)> {
+        let mut spans: Vec<(usize, usize)> = (0..haystack.len())
+            .filter_map(|start| self.at(haystack, start))
+            .collect();
+        spans.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        spans.dedup();
+        spans
+    }
+
+    /// Replace every occurrence with `marker`, answering the new bytes and how many
+    /// were replaced, or [`Inexact`] when an occurrence cannot be replaced whole.
+    fn redact(
+        &self,
+        bytes: &[u8],
+        marker: &[u8],
+    ) -> std::result::Result<(Vec<u8>, usize), Inexact> {
+        let mut chosen: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in self.spans(bytes) {
+            match chosen.last() {
+                Some(&(_, last)) if start < last && end > last => return Err(Inexact),
+                Some(&(_, last)) if start < last => {}
+                _ => chosen.push((start, end)),
+            }
+        }
+        let out = splice(bytes, &chosen, marker);
+        if self.found_in(&out) {
+            return Err(Inexact);
+        }
+        Ok((out, chosen.len()))
+    }
+
+    /// Error text with every occurrence replaced (overlapping occurrences are replaced
+    /// as one) and its backticks dropped. Dropping a backtick can join a value it split,
+    /// so the text is scrubbed once more after; if anything is still found, the text is
+    /// the marker alone.
+    fn scrub_text(&self, text: &str, marker: &str) -> String {
+        let once = |text: &str| {
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (start, end) in self.spans(text.as_bytes()) {
+                match merged.last_mut() {
+                    Some(last) if start < last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            String::from_utf8_lossy(&splice(text.as_bytes(), &merged, marker.as_bytes()))
+                .into_owned()
+        };
+        let out = once(&once(text).replace('`', ""));
+        if self.found_in(out.as_bytes()) {
+            return marker.to_string();
+        }
+        out
+    }
+}
+
+/// Where the spelling of a base64 character (either alphabet) that ends at `end`
+/// starts, the longest such spelling.
+fn base64_char_before(haystack: &[u8], end: usize) -> Option<usize> {
+    (end.saturating_sub(12)..end).find(|&from| {
+        BASE64_CHARS
+            .chars()
+            .any(|c| char_ends(haystack, from, c).contains(&end))
+    })
+}
+
+/// Where the spelling of a base64 character (either alphabet) at `start` ends, the
+/// longest such spelling.
+fn base64_char_after(haystack: &[u8], start: usize) -> Option<usize> {
+    BASE64_CHARS
+        .chars()
+        .flat_map(|c| char_ends(haystack, start, c))
+        .max()
+}
+
+fn splice(bytes: &[u8], spans: &[(usize, usize)], marker: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    for &(start, end) in spans {
+        out.extend_from_slice(&bytes[at..start]);
+        out.extend_from_slice(marker);
+        at = end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
+}
+
+/// Where `needle` ends if `haystack` spells it from `start`, each character in any of
+/// the spellings [`char_ends`] knows, mixed freely. The longest such spelling wins.
+fn spelled_at(haystack: &[u8], start: usize, needle: &str) -> Option<usize> {
+    let mut positions = vec![start];
+    for c in needle.chars() {
+        let mut next: Vec<usize> = Vec::new();
+        for &at in &positions {
+            for end in char_ends(haystack, at, c) {
+                if !next.contains(&end) {
+                    next.push(end);
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        positions = next;
+    }
+    positions.into_iter().max()
+}
+
+fn hex_value(digits: &[u8]) -> Option<u32> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+/// Where the character `c` ends if `haystack` spells it at `at`:
+///
+/// - its UTF-8 bytes, each as itself or a percent escape in either case, and `+` for a
+///   space (form encoding);
+/// - a JSON escape: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, or `\uXXXX` in
+///   either case, a surrogate pair beyond the BMP;
+/// - an HTML character reference: decimal or hex in either case, or one of the named
+///   ones that escape markup and URL characters (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+///   `&apos;`, `&sol;`, `&equals;`, `&plus;`, `&percnt;`, `&colon;`, `&num;`,
+///   `&quest;`, `&lowbar;`, `&period;`).
+fn char_ends(haystack: &[u8], at: usize, c: char) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let Some(&first) = haystack.get(at) else {
+        return ends;
+    };
+    // The bytes, each literal or percent-escaped.
+    let mut utf8 = [0u8; 4];
+    let mut positions = vec![at];
+    for &byte in c.encode_utf8(&mut utf8).as_bytes() {
+        let mut next = Vec::new();
+        for &p in &positions {
+            if haystack.get(p) == Some(&byte) {
+                next.push(p + 1);
+            }
+            if haystack.get(p) == Some(&b'%')
+                && haystack
+                    .get(p + 1..p + 3)
+                    .and_then(hex_value)
+                    .is_some_and(|v| v == u32::from(byte))
+            {
+                next.push(p + 3);
+            }
+        }
+        positions = next;
+    }
+    ends.extend(positions);
+    if c == ' ' && first == b'+' {
+        ends.push(at + 1);
+    }
+    if first == b'\\' {
+        let short = match c {
+            '"' => Some(b'"'),
+            '\\' => Some(b'\\'),
+            '/' => Some(b'/'),
+            '\u{8}' => Some(b'b'),
+            '\u{c}' => Some(b'f'),
+            '\n' => Some(b'n'),
+            '\r' => Some(b'r'),
+            '\t' => Some(b't'),
+            _ => None,
+        };
+        if short.is_some() && haystack.get(at + 1).copied() == short {
+            ends.push(at + 2);
+        }
+        let mut units = [0u16; 2];
+        let mut p = at;
+        let mut matched = true;
+        for unit in c.encode_utf16(&mut units).iter() {
+            let escaped = haystack.get(p..p + 2) == Some(b"\\u".as_slice())
+                && haystack
+                    .get(p + 2..p + 6)
+                    .and_then(hex_value)
+                    .is_some_and(|v| v == u32::from(*unit));
+            if !escaped {
+                matched = false;
+                break;
+            }
+            p += 6;
+        }
+        if matched {
+            ends.push(p);
+        }
+    }
+    if first == b'&' {
+        if let Some(semi) = haystack
+            .get(at + 1..haystack.len().min(at + 12))
+            .and_then(|rest| rest.iter().position(|&b| b == b';'))
+        {
+            let entity = &haystack[at + 1..at + 1 + semi];
+            let code = match entity {
+                [b'#', b'x' | b'X', digits @ ..] => hex_value(digits),
+                [b'#', digits @ ..]
+                    if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) =>
+                {
+                    std::str::from_utf8(digits)
+                        .ok()
+                        .and_then(|d| d.parse().ok())
+                }
+                b"amp" => Some(u32::from('&')),
+                b"lt" => Some(u32::from('<')),
+                b"gt" => Some(u32::from('>')),
+                b"quot" => Some(u32::from('"')),
+                b"apos" => Some(u32::from('\'')),
+                b"sol" => Some(u32::from('/')),
+                b"equals" => Some(u32::from('=')),
+                b"plus" => Some(u32::from('+')),
+                b"percnt" => Some(u32::from('%')),
+                b"colon" => Some(u32::from(':')),
+                b"num" => Some(u32::from('#')),
+                b"quest" => Some(u32::from('?')),
+                b"lowbar" => Some(u32::from('_')),
+                b"period" => Some(u32::from('.')),
+                _ => None,
+            };
+            if code == Some(u32::from(c)) {
+                ends.push(at + semi + 2);
+            }
+        }
+    }
+    ends
+}
+
+fn marker(name: &str) -> String {
+    format!("[redacted {SECRET_PREFIX}{name}]")
+}
+
+/// Every error the door returns, with the value and its encodings replaced and its
+/// backticks dropped (the door's text is plain sentences).
+fn scrub(error: Error, needles: &Needles, name: &str) -> Error {
+    let m = marker(name);
+    let s = |text: String| needles.scrub_text(&text, &m);
+    match error {
+        Error::InvalidArgument { name, detail } => Error::InvalidArgument {
+            name,
+            detail: s(detail),
+        },
+        Error::Endpoint(t) => Error::Endpoint(s(t)),
+        Error::Denied(denial) => {
+            let message = s(denial.message().to_string());
+            Error::Denied(denial.reworded(message))
+        }
+        Error::NotFound(t) => Error::NotFound(s(t)),
+        Error::Gone(t) => Error::Gone(s(t)),
+        Error::Conflict(t) => Error::Conflict(s(t)),
+        Error::Timeout(t) => Error::Timeout(s(t)),
+        Error::Unavailable(t) => Error::Unavailable(s(t)),
+        Error::Refused(t) => Error::Refused(s(t)),
+        Error::RetryAfter { delay, detail } => Error::RetryAfter {
+            delay,
+            detail: s(detail),
+        },
+        Error::OverBudget { detail } => Error::OverBudget { detail: s(detail) },
+        Error::Unsupported { verb, detail } => Error::Unsupported {
+            verb,
+            detail: s(detail),
+        },
+        Error::GaveUp {
+            attempts,
+            elapsed,
+            detail,
+        } => Error::GaveUp {
+            attempts,
+            elapsed,
+            detail: s(detail),
+        },
+        Error::MissingArgument(t) => Error::MissingArgument(s(t)),
+        // The rest carry an IRI or a number, never text from the wire.
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Steps 2 to 8
+// ---------------------------------------------------------------------------------
+
+/// What the final line needs, filled in as the use goes on.
+#[derive(Default)]
+struct Progress {
+    rule: Option<String>,
+    status: Option<u16>,
+    redacted: bool,
+    needles: Needles,
+}
+
+/// A request with the value placed, and what to scan its answer for.
+struct Placed {
+    headers: Vec<(String, String)>,
+    url: Url,
+    needles: Needles,
+}
+
+fn where_to(method: Method, host: &str, path: &str) -> String {
+    format!("{} to {host}{path}", method.as_str())
+}
+
+impl Door {
+    fn line(
+        &self,
+        parsed: &Parsed,
+        principal: &str,
+        progress: &Progress,
+        outcome: Outcome,
+    ) -> UseLine {
+        UseLine {
+            secret: parsed.reference(),
+            principal: principal.to_string(),
+            rule: progress.rule.clone(),
+            method: self.method,
+            host: parsed.host.clone(),
+            path: parsed.url.path().to_string(),
+            outcome,
+            status: progress.status,
+        }
+    }
+
+    /// The one covering rule (step 3).
+    fn rule(&self, inv: &Invocation<'_>, parsed: &Parsed) -> Result<Rule> {
+        let reference = parsed.reference();
+        // Read before anything can fail: on a kernel with a clock this makes every later
+        // failure volatile, so a composition that catches one is never cached.
+        let now = inv.now();
+        let named: Vec<Rule> = self
+            .seams
+            .rules
+            .all()?
+            .into_iter()
+            .map(|stored| stored.rule)
+            .filter(|rule| rule.secret() == parsed.name)
+            .collect();
+        if named.is_empty() {
+            // A miss is cached by a composition that catches it, hung from what the
+            // failure depended on: the thread every rule write for this secret cuts.
+            inv.depends_on(super::secret_thread(&parsed.name));
+            return Err(Error::NotFound(format!("no egress rule names {reference}")));
+        }
+        let request = Use::new(
+            &parsed.name,
+            parsed.found.position(),
+            self.method,
+            &parsed.host,
+            parsed.port,
+            parsed.url.path(),
+            now,
+        );
+        let verdicts: Vec<(&Rule, std::result::Result<(), Uncovered>)> = named
+            .iter()
+            .map(|rule| (rule, covers(rule, &request)))
+            .collect();
+        let mut covering: Vec<&Rule> = verdicts
+            .iter()
+            .filter(|(_, verdict)| verdict.is_ok())
+            .map(|(rule, _)| *rule)
+            .collect();
+        let to = where_to(self.method, &parsed.host, parsed.url.path());
+        match covering.len() {
+            0 => {
+                let why = match verdicts.as_slice() {
+                    [(_, Err(reason))] => format!(": {reason}"),
+                    _ => String::new(),
+                };
+                Err(Error::Denied(
+                    format!("no egress rule lets {reference} be sent with {to}{why}").into(),
+                ))
+            }
+            1 => Ok(covering.pop().expect("one").clone()),
+            n => {
+                let ids: Vec<&str> = covering.iter().map(|rule| rule.id()).collect();
+                Err(Error::Conflict(format!(
+                    "{n} egress rules cover sending {reference} with {to} ({}), and they \
+                     may place it or treat an echo differently, so the door refuses; narrow \
+                     the rules until one covers it",
+                    ids.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Place the value (step 6): the header list and URL the request goes out with, and
+    /// the needles the answer is scanned for.
+    fn place(&self, parsed: &Parsed, rule: &Rule, secret: &Secret) -> Result<Placed> {
+        let reference = parsed.reference();
+        if secret.bytes().len() < MIN_SECRET_BYTES {
+            return Err(Error::Conflict(format!(
+                "the stored secret {reference} is shorter than {MIN_SECRET_BYTES} bytes, so \
+                 the door does not send it"
+            )));
+        }
+        let value = std::str::from_utf8(secret.bytes()).map_err(|_| {
+            Error::Conflict(format!(
+                "the stored secret {reference} is not UTF-8 text, so it cannot be placed in \
+                 a request"
+            ))
+        })?;
+        let cannot = |how: &str, code: &str| {
+            Error::Conflict(format!(
+                "the stored secret {reference} cannot be sent as {how} ({code})"
+            ))
+        };
+        let mut headers = parsed.headers.clone();
+        let mut url = parsed.url.clone();
+        let mut basic = None;
+        match rule.placement() {
+            Placement::Bearer | Placement::Basic { .. } | Placement::BasicUserIsSecret => {
+                let auth = match rule.placement() {
+                    Placement::Bearer => {
+                        auth::bearer(value).map_err(|e| cannot("a Bearer token", e.code()))?
+                    }
+                    Placement::Basic { user } => auth::basic(user, value)
+                        .map_err(|e| cannot("a Basic password", e.code()))?,
+                    _ => auth::basic(value, "").map_err(|e| cannot("a Basic user id", e.code()))?,
+                };
+                if auth.scheme() == auth::Scheme::Basic {
+                    basic = Some(auth.clone());
+                }
+                headers.retain(|(h, _)| !h.eq_ignore_ascii_case("authorization"));
+                headers.push(("Authorization".into(), auth.into_string()));
+            }
+            Placement::Header(name) => {
+                if value.chars().any(char::is_control) || value.trim() != value {
+                    return Err(cannot(
+                        "a header value",
+                        "a control character, or a space at either end",
+                    ));
+                }
+                for (h, v) in headers.iter_mut() {
+                    if h.eq_ignore_ascii_case(name) {
+                        *v = value.to_string();
+                    }
+                }
+            }
+            Placement::Query(param) => {
+                let query = url.query().unwrap_or("").to_string();
+                let encoded = utf8_percent_encode(value, QUERY_VALUE).to_string();
+                // Every piece as written, empty ones and a trailing `&` included.
+                let rebuilt: Vec<String> = query
+                    .split('&')
+                    .map(|piece| match piece.split_once('=') {
+                        Some((name, raw))
+                            if decoded(name) == *param && decoded(raw) == reference =>
+                        {
+                            format!("{name}={encoded}")
+                        }
+                        _ => piece.to_string(),
+                    })
+                    .collect();
+                url.set_query(Some(&rebuilt.join("&")));
+            }
+        }
+        let needles = Needles::of(value, basic.as_ref());
+        Ok(Placed {
+            headers,
+            url,
+            needles,
+        })
+    }
+
+    /// Steps 3 to 8, after the gate.
+    async fn used(
+        &self,
+        inv: &Invocation<'_>,
+        parsed: &Parsed,
+        principal: &str,
+        progress: &mut Progress,
+    ) -> Result<Representation> {
+        let reference = parsed.reference();
+        let path = parsed.url.path();
+        let to = where_to(self.method, &parsed.host, path);
+
+        // 3. The one rule that covers this request.
+        let rule = self.rule(inv, parsed)?;
+        progress.rule = Some(rule.iri());
+
+        // 4. The net ACL, under the caller's capability, before anything is fetched.
+        if !net_allows_port(inv.capability, &parsed.host, Some(parsed.port), path) {
+            return Err(Error::Denied(
+                format!("the capability does not grant {to}").into(),
+            ));
+        }
+
+        // 5. The reservation: if the use cannot be logged, nothing is fetched or sent.
+        self.seams
+            .audit
+            .write(&self.line(parsed, principal, progress, Outcome::Sending))
+            .map_err(|_| {
+                Error::Endpoint(format!(
+                    "the use of {reference} could not be logged, so the request was not sent"
+                ))
+            })?;
+
+        // 6. Fetch and place.
+        let secret = self
+            .seams
+            .secrets
+            .get(&parsed.name)
+            .map_err(|_| {
+                Error::Endpoint(format!(
+                    "the secret store could not be read for {reference}, so the request was \
+                     not sent"
+                ))
+            })?
+            .ok_or_else(|| {
+                // Not `NotFound`: no write the kernel sees creates a secret, so a miss
+                // here has no thread to hang a caught fallback from (core caches a
+                // caught `NotFound`, and never a caught `Conflict`).
+                Error::Conflict(format!(
+                    "an egress rule covers this use, but the secret store holds no \
+                     {reference}, so nothing was sent"
+                ))
+            })?;
+        let Placed {
+            headers,
+            url,
+            needles,
+        } = self.place(parsed, &rule, &secret)?;
+        drop(secret);
+        progress.needles = needles;
+
+        // 7. Send through the shared path, judging every redirect target first.
+        let now = inv.now();
+        let method = self.method;
+        let rule_ref = &rule;
+        let name = parsed.name.as_str();
+        let position = parsed.found.position();
+        let capability = inv.capability;
+        let judge = move |next: &Url| -> Result<()> {
+            let host = next.host_str().unwrap_or("");
+            let target = format!("{} {host}{}", method.as_str(), next.path());
+            if matches!(rule_ref.placement(), Placement::Query(_)) {
+                return Err(Error::Denied(
+                    format!(
+                        "a secret placed in the query is never sent on to a redirect target, \
+                         so the door did not follow {target}"
+                    )
+                    .into(),
+                ));
+            }
+            if next.scheme() != "https" {
+                return Err(Error::Denied(
+                    format!(
+                        "a secret is sent only over https; the redirect target {target} is {}",
+                        next.scheme()
+                    )
+                    .into(),
+                ));
+            }
+            if !next.username().is_empty() || next.password().is_some() {
+                return Err(Error::Denied(
+                    format!(
+                        "the redirect target {target} carries a user name or password, so \
+                         the door did not follow it"
+                    )
+                    .into(),
+                ));
+            }
+            let port = next.port_or_known_default().unwrap_or(443);
+            let hop = Use::new(name, position, method, host, port, next.path(), now);
+            match covers(rule_ref, &hop) {
+                Ok(()) => {}
+                Err(Uncovered::Host | Uncovered::Port) => {
+                    return Err(Error::Denied(
+                        format!(
+                            "the redirect target {target} is on another host or port than \
+                             the egress rule for {SECRET_PREFIX}{name} allows, so nothing was \
+                             sent to it"
+                        )
+                        .into(),
+                    ))
+                }
+                Err(_) => {
+                    return Err(Error::Denied(
+                        format!(
+                            "the egress rule for {SECRET_PREFIX}{name} does not cover {target}, \
+                             the redirect target"
+                        )
+                        .into(),
+                    ))
+                }
+            }
+            if !net_allows_port(capability, host, Some(port), next.path()) {
+                return Err(Error::Denied(
+                    format!("the capability does not grant {target}, the redirect target").into(),
+                ));
+            }
+            Ok(())
+        };
+        let answered = Arc::new(AtomicU32::new(0));
+        let transport = Arc::new(Answered {
+            inner: self.seams.transport.clone(),
+            status: answered.clone(),
+        });
+        let endpoint = HttpEndpoint::new(self.method, transport)
+            .with_max_response_bytes(self.seams.max_response_bytes);
+        let sent = endpoint
+            .send(
+                inv,
+                url,
+                // The thread is the URL as the caller wrote it, with the reference: a
+                // cut listener hears it, so it never holds the placed value.
+                crate::url_thread(&parsed.url),
+                headers,
+                parsed.body.clone(),
+                Redirects::Judged(&judge),
+                Caching::Never,
+            )
+            .await;
+        // The last status the origin answered, on an error too.
+        progress.status = match answered.load(Ordering::SeqCst) {
+            0 => None,
+            status => u16::try_from(status).ok(),
+        };
+        let sent = sent.map_err(|error| match (error, progress.status) {
+            // The status table's 404 and 410. Under a credential an origin's 404 can
+            // mean the credential may not see the resource, and nothing the kernel
+            // sees cuts a thread when that changes: core caches a caught `NotFound`
+            // and never a caught `Refused`.
+            (Error::NotFound(_), Some(status)) => Error::Refused(format!(
+                "{} answered HTTP {status} to {to} with {reference}, so the resource is \
+                 absent or the credential may not see it",
+                parsed.host
+            )),
+            (error, _) => error,
+        })?;
+        let status = sent.status;
+
+        // 8. Scan the answer.
+        let withheld = |why: &str| {
+            Error::Conflict(format!(
+                "the request was sent and {} answered HTTP {status}, but {why}, so the answer \
+                 is withheld",
+                parsed.host
+            ))
+        };
+        let encoded = sent.headers.iter().any(|(h, v)| {
+            h.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")
+        });
+        if encoded {
+            return Err(withheld(
+                "the answer is compressed and a compressed answer cannot be scanned for the \
+                 credential",
+            ));
+        }
+        let named = |name: &str| {
+            sent.headers
+                .iter()
+                .filter(|(h, _)| h.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+                .collect::<Vec<&str>>()
+        };
+        if status == 206 || !named("content-range").is_empty() {
+            return Err(withheld(
+                "it is part of a representation (HTTP 206 or a Content-Range), and each part \
+                 could carry part of the credential past the scan",
+            ));
+        }
+        // HEAD collects no body, and a 304's length is the selected representation's.
+        let lengths = named("content-length");
+        if self.method != Method::Head && status != 304 && !lengths.is_empty() {
+            let arrived = sent.repr.bytes.len();
+            if !lengths
+                .iter()
+                .all(|length| length.parse::<usize>().ok() == Some(arrived))
+            {
+                return Err(withheld(&format!(
+                    "its Content-Length does not match the {arrived} bytes that arrived, so \
+                     it may have been cut short"
+                )));
+            }
+        }
+        let echoed = |served_only: bool| {
+            sent.headers.iter().any(|(h, v)| {
+                (!served_only || h.eq_ignore_ascii_case("content-type"))
+                    && (progress.needles.found_in(h.as_bytes())
+                        || progress.needles.found_in(v.as_bytes()))
+            })
+        };
+        let mut repr = sent.repr;
+        match rule.echo() {
+            Echo::Redact => {
+                if echoed(true) {
+                    return Err(withheld("its content type contains the credential"));
+                }
+                let (bytes, count) = progress
+                    .needles
+                    .redact(&repr.bytes, marker(&parsed.name).as_bytes())
+                    .map_err(|Inexact| {
+                        withheld(
+                            "the credential appears in it in a way that cannot be replaced \
+                             exactly",
+                        )
+                    })?;
+                if count > 0 {
+                    progress.redacted = true;
+                    repr = Representation::new(
+                        repr.repr_type
+                            .with_param("egress-redacted", count.to_string()),
+                        bytes,
+                    );
+                }
+            }
+            _ => {
+                if echoed(false) || progress.needles.found_in(&repr.bytes) {
+                    return Err(withheld("the answer contains the credential"));
+                }
+            }
+        }
+        Ok(repr.with_expiry(Expiry::Always))
+    }
+}
+
+#[async_trait]
+impl Endpoint for Door {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // 1. The arguments and the one reference.
+        let parsed = parse(inv, self.method)?;
+        let reference = parsed.reference();
+
+        // 2. The use grant and a principal, before any rule or secret is consulted.
+        let scope = format!("{USE_SCOPE_PREFIX}{}", parsed.name);
+        let excluded = format!("{USE_SCOPE_PREFIX}-{}", parsed.name);
+        let held = inv.capability.allows(&scope)
+            && !inv
+                .capability
+                .scopes()
+                .is_some_and(|scopes| scopes.contains(&excluded));
+        if !held {
+            return Err(Error::Denied(
+                format!("the capability does not grant use of {reference}").into(),
+            ));
+        }
+        let Some(principal) = inv.capability.principal() else {
+            return Err(Error::Denied(
+                format!(
+                    "using {reference} needs a capability that names one principal, and this \
+                     one names none"
+                )
+                .into(),
+            ));
+        };
+
+        // 3 to 8, then the final line, whatever happened.
+        let mut progress = Progress::default();
+        let answer = self.used(inv, &parsed, principal, &mut progress).await;
+        let answer = answer.map_err(|e| scrub(e, &progress.needles, &parsed.name));
+        let outcome = match &answer {
+            Ok(_) if progress.redacted => Outcome::Redacted,
+            Ok(_) => Outcome::Ok,
+            Err(e) => Outcome::Refused(e.kind()),
+        };
+        let logged = self
+            .seams
+            .audit
+            .write(&self.line(&parsed, principal, &progress, outcome));
+        match (answer, logged) {
+            (Ok(_), Err(_)) => Err(Error::Endpoint(format!(
+                "the request was sent, but its use of {reference} could not be logged, so the \
+                 answer is withheld"
+            ))),
+            (answer, _) => answer,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self.method {
+            Method::Get => "http-egress-get",
+            Method::Head => "http-egress-head",
+            Method::Post => "http-egress-post",
+            Method::Put => "http-egress-put",
+            Method::Patch => "http-egress-patch",
+            Method::Delete => "http-egress-delete",
+            Method::Propfind => "http-egress-propfind",
+            Method::Report => "http-egress-report",
+        }
+    }
+
+    fn describe(&self) -> Description {
+        let method = self.method.as_str();
+        let header = |name: &str, summary: &str| {
+            ArgSpec::new(name)
+                .optional()
+                .class(XSD_STRING)
+                .summary(summary)
+        };
+        let mut description = Description::new(door_id(self.method))
+            .title(format!("HTTP {method} with a stored secret"))
+            .summary(format!(
+                "Send an HTTP {method} over https with a stored secret placed where an egress \
+                 rule allows. Pass urn:secret:NAME as the whole authorization value, a whole \
+                 header value or a whole query parameter value. Needs urn:cap:secret:use:NAME, \
+                 the net grant and a principal. No range requests. Never cached; every use is \
+                 logged; the value never reaches the answer."
+            ))
+            .verb(self.method.verb())
+            .requires("urn:cap:net:*")
+            .requires("urn:cap:secret:use:*")
+            .requires("urn:cap:principal:*")
+            .output(if self.method == Method::Head {
+                "text/plain"
+            } else {
+                "application/octet-stream"
+            })
+            .input(
+                ArgSpec::new("url")
+                    .class(XSD_ANY_URI)
+                    .summary("the absolute https URL to request"),
+            )
+            .input(header("accept", "value for the Accept header"))
+            .input(header(
+                "authorization",
+                "urn:secret:NAME, for a rule that places the secret in Authorization",
+            ))
+            .input(header(
+                "headers",
+                "extra request headers, one Name: Value per line; a value may be \
+                 urn:secret:NAME",
+            ))
+            .fails(FailureClass::Transient)
+            .fails(FailureClass::Unknown);
+        if self.method.is_mutating() {
+            description = description.requires("urn:cap:kernel:cut");
+        }
+        if self.method != Method::Head {
+            description = description
+                .fails(FailureClass::RetryAfter)
+                .fails(FailureClass::OverBudget)
+                .fails(FailureClass::Refused);
+        }
+        if self.method.sends_body() {
+            description = description
+                .input(header(
+                    "content",
+                    "the request body bytes, sent as given; never a secret reference",
+                ))
+                .input(header("content_type", "value for the Content-Type header"));
+        }
+        description
+    }
+}
