@@ -86,6 +86,18 @@
 //! on. So a refresh token the server rotated is stored even when the caller who asked is
 //! gone. Nothing is spawned; the crate has no runtime.
 //!
+//! Such a request can be collected hours after it was sent, so a token's lifetime and a
+//! `Retry-After` count from when it was **sent**. A token already due for renewal when it is
+//! collected is not handed out: that use asks again, once.
+//!
+//! [`TokenSource::forget`] and [`TokenSource::resume`] mark a running request as
+//! superseded. It runs to its end, so a refresh token it rotates is stored only while the
+//! store still holds the old one; its token is neither held nor handed out, and its failure
+//! (`invalid_grant`, or a `replace` that answers `false`) does not stop the client. Every
+//! caller waiting for it, and every caller who arrives before it ends, waits for it to end
+//! and then asks again; two requests never run at once for one client. A `Retry-After` it
+//! brings is still kept.
+//!
 //! A token endpoint that answers 429 or a 5xx is busy or failing, whatever its body says:
 //! the use answers `Unavailable` saying so, with the status. When the answer has a
 //! `Retry-After`, no use asks again before then (at most five minutes): each answers the
@@ -93,7 +105,8 @@
 //!
 //! When the API answers 401 because a token was revoked, or after another person signed
 //! in, the host calls [`TokenSource::forget`]: the held token is dropped and the next use
-//! asks again. The door never calls it by itself.
+//! asks again. The door never calls it by itself. After a new sign-in the host puts the new
+//! refresh token in the store and calls [`TokenSource::resume`] and `forget`.
 //!
 //! ## What this client refuses
 //!
@@ -108,12 +121,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use futures_util::future::{FutureExt, Shared};
 use ikigai_core::{Clock, Error, Result, Time};
 use oauth2::basic::{BasicClient, BasicErrorResponseType, BasicTokenType};
@@ -369,13 +381,15 @@ enum State {
     Empty,
     /// A token, handed out until `renew_at` on the clock.
     Held { token: Vec<u8>, renew_at: Time },
-    /// A token request is running. `id` tells this one from a later one; `keep` is
-    /// false once [`TokenSource::forget`] was called while it ran, so its token is
-    /// handed to the callers already waiting but not held.
+    /// A token request is running. `id` tells this one from a later one. `superseded`
+    /// is set by [`TokenSource::forget`] and [`TokenSource::resume`]: the request still
+    /// runs to its end (so a refresh token it rotates is stored while the store holds the
+    /// old one), but its token is neither held nor handed out, its failure does not stop
+    /// the client, and every caller awaiting it asks again. Only its `Retry-After` counts.
     Renewing {
         renewal: Renewal,
         id: u64,
-        keep: bool,
+        superseded: Arc<AtomicBool>,
     },
     /// The token endpoint was busy and asked, by `Retry-After`, not to be asked again
     /// before `until`. Every use until then answers `error` and sends nothing.
@@ -497,75 +511,107 @@ impl TokenSource {
     /// (a timeout, a closed connection) leaves it to the next. So a refresh token the
     /// server rotated is stored whoever reads the answer, and one request is made however
     /// many callers ask.
+    ///
+    /// Such a request can be collected long after it was sent. Its token's time counts
+    /// from the sending, so one already due for renewal when it is collected is not handed
+    /// out: this use asks again, once. A request marked superseded (by `forget` or
+    /// `resume`) is awaited to its end, then this use asks again; two requests never run
+    /// at once for one client.
     async fn token(&self, name: &str, managed: &Managed) -> Result<Secret> {
         self.env.refuse_query_placement(name)?;
-        let (renewal, id) = {
-            let mut state = managed.state();
-            let now = self.env.now();
-            match &*state {
-                State::Held { token, renew_at } if now < *renew_at => {
-                    return Ok(Secret::new(token.clone()));
-                }
-                State::Waiting { until, error } if now < *until => return Err(error.clone()),
-                State::Stopped(error) => return Err(error.clone()),
-                State::Renewing { renewal, id, .. } => (renewal.clone(), *id),
-                _ => {
-                    let env = self.env.clone();
-                    let client = managed.client.clone();
-                    let owned = name.to_string();
-                    let request: Pin<Box<dyn Future<Output = Outcome> + Send>> =
-                        Box::pin(async move { env.request(&owned, &client).await });
-                    let renewal = request.shared();
-                    let id = managed.renewals.fetch_add(1, Ordering::Relaxed);
-                    *state = State::Renewing {
-                        renewal: renewal.clone(),
+        let mut asked_again = false;
+        loop {
+            let (renewal, id, mark) = {
+                let mut state = managed.state();
+                let now = self.env.now();
+                match &*state {
+                    State::Held { token, renew_at } if now < *renew_at => {
+                        return Ok(Secret::new(token.clone()));
+                    }
+                    State::Waiting { until, error } if now < *until => return Err(error.clone()),
+                    State::Stopped(error) => return Err(error.clone()),
+                    State::Renewing {
+                        renewal,
                         id,
-                        keep: true,
-                    };
-                    (renewal, id)
+                        superseded,
+                    } => (renewal.clone(), *id, superseded.clone()),
+                    _ => {
+                        let env = self.env.clone();
+                        let client = managed.client.clone();
+                        let owned = name.to_string();
+                        let request: Pin<Box<dyn Future<Output = Outcome> + Send>> =
+                            Box::pin(async move { env.request(&owned, &client).await });
+                        let renewal = request.shared();
+                        let id = managed.renewals.fetch_add(1, Ordering::Relaxed);
+                        let mark = Arc::new(AtomicBool::new(false));
+                        *state = State::Renewing {
+                            renewal: renewal.clone(),
+                            id,
+                            superseded: mark.clone(),
+                        };
+                        (renewal, id, mark)
+                    }
                 }
-            }
-        };
-        let outcome = renewal.await;
-        {
-            // The first caller to see the outcome records it; the rest find it recorded.
-            let mut state = managed.state();
-            if let State::Renewing {
-                id: current, keep, ..
-            } = &*state
-            {
-                if *current == id {
-                    *state = match &outcome {
-                        Ok((token, renew_at)) if *keep => State::Held {
-                            token: token.clone(),
-                            renew_at: *renew_at,
-                        },
-                        Ok(_) | Err(Failed::Retry(_)) => State::Empty,
-                        Err(Failed::Wait(error, until)) => State::Waiting {
-                            until: *until,
-                            error: error.clone(),
-                        },
-                        Err(Failed::Stop(error)) => State::Stopped(error.clone()),
-                    };
+            };
+            let outcome = renewal.await;
+            let (superseded, stale) = {
+                // The first caller to see the outcome records it; the rest find it
+                // recorded. The mark is read under the lock, where `forget` and `resume`
+                // set it, so a mark made up to this moment counts for every caller.
+                let mut state = managed.state();
+                let now = self.env.now();
+                let stale = matches!(&outcome, Ok((_, renew_at)) if *renew_at <= now);
+                let superseded = mark.load(Ordering::SeqCst);
+                if let State::Renewing { id: current, .. } = &*state {
+                    if *current == id {
+                        *state = match &outcome {
+                            Err(Failed::Wait(error, until)) => State::Waiting {
+                                until: *until,
+                                error: error.clone(),
+                            },
+                            _ if superseded || stale => State::Empty,
+                            Ok((token, renew_at)) => State::Held {
+                                token: token.clone(),
+                                renew_at: *renew_at,
+                            },
+                            Err(Failed::Retry(_)) => State::Empty,
+                            Err(Failed::Stop(error)) => State::Stopped(error.clone()),
+                        };
+                    }
                 }
+                (superseded, stale)
+            };
+            if superseded || (stale && !asked_again) {
+                asked_again |= stale && !superseded;
+                continue;
             }
+            return outcome
+                .map(|(token, _)| Secret::new(token))
+                .map_err(Failed::into_error);
         }
-        outcome
-            .map(|(token, _)| Secret::new(token))
-            .map_err(Failed::into_error)
     }
 
     /// Start a stopped client again, after a person signed in and the host put a new
-    /// refresh token in the store. Answers `false` when no client has this name. A
-    /// client that has not stopped is not changed.
+    /// refresh token in the store. Answers `false` when no client has this name.
+    ///
+    /// A token request running at that moment (one a caller who hung up left behind,
+    /// perhaps hours ago) is marked superseded: it runs to its end, so a refresh token it
+    /// rotates is stored only while the store still holds the old one, but its token is not
+    /// used and its failure (`invalid_grant`, or a `replace` that answers `false` because
+    /// the store now holds the new sign-in's token) does not stop the client. The next use
+    /// waits for it to end and then asks again with the new refresh token. A held token is
+    /// not dropped ([`TokenSource::forget`] does that); a host that signed in a different
+    /// person calls both.
     pub async fn resume(&self, name: &str) -> bool {
         let name = name.trim_start_matches("urn:secret:");
         let Some(managed) = self.clients.get(name) else {
             return false;
         };
         let mut state = managed.state();
-        if matches!(*state, State::Stopped(_)) {
-            *state = State::Empty;
+        match &*state {
+            State::Stopped(_) => *state = State::Empty,
+            State::Renewing { superseded, .. } => superseded.store(true, Ordering::SeqCst),
+            State::Empty | State::Held { .. } | State::Waiting { .. } => {}
         }
         true
     }
@@ -579,18 +625,23 @@ impl TokenSource {
     /// calls it by itself on a 401, since a caller could then cause token requests at will.
     ///
     /// It never touches the refresh token, does not start a stopped client
-    /// ([`TokenSource::resume`] does), and does not end a `Retry-After` wait. A token
-    /// request already running finishes, so a refresh token it rotates is still stored,
-    /// but the token it brings is not held.
+    /// ([`TokenSource::resume`] does), and does not end a `Retry-After` wait.
+    ///
+    /// A token request running at that moment is marked superseded: it runs to its end,
+    /// so a refresh token it rotates is stored only while the store still holds the old
+    /// one, but its token is neither held nor handed out, and its failure does not stop the
+    /// client. Every caller waiting for it, and every caller arriving before it ends, waits
+    /// for it to end and then asks again; two requests never run at once for one client.
+    /// A `Retry-After` it brings is still kept.
     pub async fn forget(&self, name: &str) -> bool {
         let name = name.trim_start_matches("urn:secret:");
         let Some(managed) = self.clients.get(name) else {
             return false;
         };
         let mut state = managed.state();
-        match &mut *state {
+        match &*state {
             State::Held { .. } => *state = State::Empty,
-            State::Renewing { keep, .. } => *keep = false,
+            State::Renewing { superseded, .. } => superseded.store(true, Ordering::SeqCst),
             State::Empty | State::Waiting { .. } | State::Stopped(_) => {}
         }
         true
@@ -719,6 +770,10 @@ impl Env {
         name: &str,
         client: &TokenClient,
     ) -> std::result::Result<(Vec<u8>, Time), Failed> {
+        // Everything before the transport is synchronous, so this is when the request is
+        // sent. A token's lifetime and a `Retry-After` count from here, not from when a
+        // caller (perhaps hours later) collects the answer.
+        let sent = self.now();
         let secret = self.client_secret(name, client)?;
         let token_url = TokenUrl::from_url(client.token_url.clone());
         let mut oauth = BasicClient::new(ClientId::new(client.client_id.clone()))
@@ -731,7 +786,7 @@ impl Env {
         let http = Wire {
             transport: self.transport.clone(),
             token_url: client.token_url.clone(),
-            clock: self.clock.clone(),
+            sent,
         };
         let response =
             match client.grant {
@@ -751,7 +806,7 @@ impl Env {
                         .add_scopes(scopes)
                         .request_async(&http)
                         .await
-                        .map_err(|e| self.failed(name, client, e))?
+                        .map_err(|e| failed(name, client, sent, e))?
                 }
                 Grant::RefreshToken {
                     ref store,
@@ -789,7 +844,7 @@ impl Env {
                             {
                                 Failed::Stop(not_accepted(name, client))
                             }
-                            other => self.failed(name, client, other),
+                            other => failed(name, client, sent, other),
                         })?;
                     // The old token is spent once the server answered: store the new one
                     // before anything else can refuse this answer.
@@ -832,39 +887,38 @@ impl Env {
         let margin = client.renew_before.min(lifetime / 2);
         let keep = lifetime.saturating_sub(margin);
         let renew_at = Time(
-            self.now()
-                .0
+            sent.0
                 .saturating_add(u64::try_from(keep.as_millis()).unwrap_or(u64::MAX)),
         );
         let token = response.access_token().secret().as_bytes().to_vec();
         Ok((token, renew_at))
     }
+}
 
-    /// A failed token request: a busy endpoint holds callers back until its `Retry-After`
-    /// (at most [`MAX_RETRY_AFTER`]); anything else is retried on the next use.
-    fn failed(
-        &self,
-        name: &str,
-        client: &TokenClient,
-        error: RequestTokenError<WireError, StandardErrorResponse<BasicErrorResponseType>>,
-    ) -> Failed {
-        let wait = match &error {
-            RequestTokenError::Request(WireError::Busy { wait, .. }) => *wait,
-            _ => None,
-        };
-        let error = refused(name, client, error);
-        match wait {
-            Some(wait) if !wait.is_zero() => {
-                let wait = wait.min(MAX_RETRY_AFTER);
-                let until = Time(
-                    self.now()
-                        .0
-                        .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
-                );
-                Failed::Wait(error, until)
-            }
-            _ => Failed::Retry(error),
+/// A failed token request: a busy endpoint holds callers back until its `Retry-After`
+/// (at most [`MAX_RETRY_AFTER`]), counted from `sent`; anything else is retried on the
+/// next use.
+fn failed(
+    name: &str,
+    client: &TokenClient,
+    sent: Time,
+    error: RequestTokenError<WireError, StandardErrorResponse<BasicErrorResponseType>>,
+) -> Failed {
+    let wait = match &error {
+        RequestTokenError::Request(WireError::Busy { wait, .. }) => *wait,
+        _ => None,
+    };
+    let error = refused(name, client, error);
+    match wait {
+        Some(wait) if !wait.is_zero() => {
+            let wait = wait.min(MAX_RETRY_AFTER);
+            let until = Time(
+                sent.0
+                    .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+            );
+            Failed::Wait(error, until)
         }
+        _ => Failed::Retry(error),
     }
 }
 
@@ -1054,8 +1108,9 @@ impl WireError {
 struct Wire {
     transport: Arc<dyn HttpTransport>,
     token_url: Url,
-    /// To read a `Retry-After` given as an HTTP date.
-    clock: Arc<dyn Clock>,
+    /// When the request was sent: a `Retry-After` given as an HTTP date is read as a
+    /// wait from this moment.
+    sent: Time,
 }
 
 type WireFuture<'c> =
@@ -1102,7 +1157,7 @@ impl Wire {
             // The body is not read: an HTML error page says nothing a person can use here.
             let wait = answer
                 .header("retry-after")
-                .and_then(|value| crate::status::retry_after(value, Some(self.clock.now())));
+                .and_then(|value| crate::status::retry_after(value, Some(self.sent)));
             return Err(WireError::Busy {
                 status: answer.status,
                 wait,

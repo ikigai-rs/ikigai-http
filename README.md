@@ -538,7 +538,10 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
   minutes (`with_assumed_lifetime`). However many callers ask at once, one request is made.
   A request, once started, belongs to the client, not to the caller who started it: a caller
   who hangs up (a timeout, a closed connection) leaves it for the next caller to carry on, so a
-  refresh token the server rotated is still stored. Nothing is spawned.
+  refresh token the server rotated is still stored. Nothing is spawned. Such a request can be
+  collected hours later, so a token's lifetime, and a `Retry-After`, count from when the
+  request was **sent**, not from when its answer is read: a token already due for renewal when
+  it is collected is not handed out, and that use asks again, once.
 - **A busy token endpoint.** A 429 or any 5xx, whatever its body, answers `Unavailable`:
   the token endpoint is busy or failing (with the status), try again later. With a
   `Retry-After`, no use asks again before then, for at most five minutes; each use in between
@@ -549,6 +552,15 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
   so the next use asks the token endpoint again. It never touches the refresh token, and does
   not start a stopped client (`resume` does). The door does not call it by itself on a 401:
   a caller could then cause token requests at will.
+- **`forget` and `resume` supersede a running request.** A request left by a caller who hung
+  up may still be running when the host calls either. It is marked superseded: it runs to its
+  end, so a refresh token it rotates is stored only while the store still holds the old one,
+  but its token is neither held nor handed out, and its failure (`invalid_grant`, or a
+  `replace` that answers `false` because the store now holds a new sign-in's token) does not
+  stop the client. Every caller waiting for it, and every caller who arrives before it ends,
+  waits for it to end and then asks again; two requests never run at once for one client. A
+  `Retry-After` it brings is still kept. After a new sign-in, a host puts the new refresh token
+  in the store and calls `resume` and `forget`.
 - **Refresh tokens are the host's to keep.** A host provides a `RefreshTokenStore`: `read`, and
   `replace(name, old, new)`, which replaces the old token with the new one in one step only if
   it is still the old one. `MemoryRefreshTokenStore` keeps tokens in memory. **Without a
@@ -566,7 +578,8 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
   the store replaced it meanwhile, the sentence says so. Either way every use answers
   `Conflict` with a sentence that says a person must sign in again and should revoke the
   client's tokens if they did not expect this. After a person signs in and the host stores the
-  new refresh token, `TokenSource::resume` starts the client again.
+  new refresh token, `TokenSource::resume` starts the client again (and supersedes a request
+  still running with the old one, as above).
 - **A lost answer can still stop the client.** If the connection breaks after the server
   rotated the refresh token but before its answer arrived, the new refresh token is never
   seen and the old one is spent: the next refresh is refused, the client stops, and a person

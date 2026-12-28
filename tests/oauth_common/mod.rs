@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -118,6 +118,26 @@ pub struct Server {
     token_requests: Mutex<Vec<HttpRequest>>,
     api_requests: Mutex<Vec<HttpRequest>>,
     other: Mutex<usize>,
+    /// Token requests the transport is carrying now, and the most at one moment.
+    in_flight: AtomicUsize,
+    most_in_flight: AtomicUsize,
+}
+
+/// Counts a token request in flight until it is dropped, finished or not.
+struct InFlight<'a>(&'a Server);
+
+impl<'a> InFlight<'a> {
+    fn new(server: &'a Server) -> Self {
+        let now = server.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        server.most_in_flight.fetch_max(now, Ordering::SeqCst);
+        InFlight(server)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Server {
@@ -134,6 +154,8 @@ impl Server {
             token_requests: Mutex::default(),
             api_requests: Mutex::default(),
             other: Mutex::new(0),
+            in_flight: AtomicUsize::new(0),
+            most_in_flight: AtomicUsize::new(0),
         }
     }
     pub fn issuing(expires_in: u64) -> Self {
@@ -191,6 +213,10 @@ impl Server {
     }
     pub fn api_requests(&self) -> Vec<HttpRequest> {
         self.api_requests.lock().unwrap().clone()
+    }
+    /// The most token requests the transport carried at one moment.
+    pub fn most_in_flight(&self) -> usize {
+        self.most_in_flight.load(Ordering::SeqCst)
     }
     pub fn other_requests(&self) -> usize {
         *self.other.lock().unwrap()
@@ -316,6 +342,7 @@ impl Future for YieldOnce {
 impl HttpTransport for Server {
     async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, String> {
         if request.url == TOKEN_URL {
+            let _in_flight = InFlight::new(self);
             if self.slow {
                 YieldOnce(false).await;
             }

@@ -31,8 +31,16 @@ protocol is `oauth2` 5.0.0 with default features off.
 - A token endpoint that answers 429 or a 5xx is said to be busy or failing (`Unavailable`,
   with the status), whatever its body; with a `Retry-After`, no request is made before then,
   for at most five minutes.
+- A token's lifetime and a `Retry-After` count from when the token request was sent, not
+  from when a later caller collects its answer; a token already due for renewal when it is
+  collected is not handed out, and that use asks again, once.
 - `TokenSource::forget(name)` drops a held access token, so the next use asks again: a host
   calls it after the API answers 401 for a revoked token or after another person signs in.
+- `forget` and `resume` mark a running token request as superseded: it runs to its end (a
+  refresh token it rotates is stored only while the store holds the old one), but its token
+  is not used and its failure does not stop the client; every caller waiting for it asks
+  again after it ends, and two requests never run at once for one client. A new sign-in is
+  no longer undone by a request the previous session left running.
 - A refresh token answered with `invalid_grant` "is no longer accepted: it expired, was
   revoked, or was used twice". A refusal for the client secret's rule names the client id's
   form encoding when it differs from the client id.
