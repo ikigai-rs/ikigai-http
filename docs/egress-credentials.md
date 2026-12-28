@@ -89,21 +89,28 @@ The first review of PR 64 (2026-12-27) added these; each has a test in
     replaced whole, padding included. Each needle matches with every character in any of these
     spellings, mixed freely: itself; its UTF-8 bytes as percent escapes in either case (any
     subset of characters escaped, `+` for a space); a JSON escape (`\"`, `\\`, `\/`, the short
-    control escapes, `\uXXXX` in either case, surrogate pairs); an HTML character reference
-    (decimal, hex in either case, or `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&sol;`,
-    `&equals;`, `&plus;`, `&percnt;`, `&colon;`, `&num;`, `&quest;`, `&lowbar;`, `&period;`).
+    control escapes, `\uXXXX` in either case, surrogate pairs); `\xNN` in either case, for a
+    byte (C) or a character up to U+00FF (Python, JavaScript), and `\u{...}` (Rust,
+    JavaScript, Swift), any number of leading zeros; an HTML character reference: decimal or
+    hex in either case with any number of leading zeros, with or without the semicolon, or
+    one of HTML's named references to an ASCII character (`&amp;`, `&AMP;`, `&commat;`,
+    `&bsol;`, `&excl;`, `&dollar;`, `&lpar;`, `&Hat;`, `&grave;`, `&verbar;`, and the rest of
+    that list, plus `&nbsp;`), case-sensitive as HTML reads them, the legacy `&amp`, `&AMP`,
+    `&lt`, `&LT`, `&gt`, `&GT`, `&quot`, `&QUOT` and `&nbsp` without the semicolon too
+    (ledger #5347). The scan finds the places a spelling can start (with `memchr` when there
+    are at most three such bytes) and tries there only the needles that can start with that
+    byte. It reads an answer in pieces of about 131,072 character steps and yields to the
+    executor between them, so a scan holds its thread for a few milliseconds at a time.
     The same matcher scrubs every error, so a refused redirect whose path spells the value
     partly percent-encoded is scrubbed too. Error text has its backticks dropped after the
     replacement and is scrubbed once more, so a value a backtick had split is replaced too.
     Under `echo: redact`, an answer where an occurrence cannot be replaced exactly (two
     occurrences overlap, or one is still found after replacing) is withheld with `Conflict`.
     **Still not detected:** an encoding applied twice (`%2541`, JSON inside a percent-encoded
-    string); HTML character references without the closing semicolon (`&#47` before a letter),
-    named ones in upper case (`&AMP;`, `&QUOT;`), named ones other than those above (`&bsol;`,
-    `&excl;`, `&dollar;`, `&lpar;` and the rest of HTML's named references), and numeric ones
-    with more leading zeros than fit in the ten characters the scan reads between `&` and `;`
-    (`&#00000000047;`); the escapes of programming languages, `\xNN` (Python, JavaScript, C)
-    and `\u{...}` (Rust, JavaScript, Swift); base64 broken across lines (MIME line folding),
+    string); named HTML references to a character outside ASCII other than `&nbsp;`
+    (`&eacute;`), a named reference without its semicolon other than the legacy ones above
+    (`&sol` before a letter), a named one in another case than HTML's (`&SOL;`); the escapes
+    of other languages (`\N{...}`, octal `\057`); base64 broken across lines (MIME line folding),
     base32, hex, UTF-16, quoted-printable, any other compression than the refused
     `Content-Encoding` (a gzip file served as `application/octet-stream`), a change of letter
     case, a value split by inserted characters, and anything derived from the value (a hash, a

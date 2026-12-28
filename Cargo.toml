@@ -29,6 +29,11 @@ async-trait = "0.1"
 # Runtime-independent AsyncRead for the host response-body seam.
 futures-io = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
+# The egress door's scan finds the places a spelling of the secret can start with it
+# (ledger #5347). Already in the graph through futures-util, so no new copy; 2.8.4 is the
+# version the lockfile resolves. `memchr`, `memchr2` and `memchr3` are 2.0's. Builds for
+# wasm32 (it falls back to portable code there).
+memchr = "2.8.4"
 # URL parsing (host/path extraction for the capability ACL); runtime-free.
 url = "2"
 # Percent-decoding for the ACL's second reading of a path (`/%61dmin` is `/admin`).

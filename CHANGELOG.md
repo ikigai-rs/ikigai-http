@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+The egress door's scan is faster, yields while it reads, and finds more spellings (ledger
+#5347).
+
+- The scan finds the places a spelling of the secret can start (with `memchr`, already in
+  the graph, now a direct dependency) and tries there only the needles that can start so,
+  without allocating. On an 18-core Apple M5 Pro, release build, 8 MiB of ordinary JSON:
+  84 ms to 30 ms under `echo: refuse`, 166 ms to 61 ms under `echo: redact`; a body
+  repeating the secret's first character, 1.2 s to 88 ms and 2.5 s to 175 ms. A test
+  compares it with the old scan on 5,000 random bodies.
+- The scan of an answer yields to the executor every 131,072 character steps, a few
+  milliseconds, so other work runs on the thread; the longest stretch measured on any body
+  is 26 ms. It needs no runtime and does the same on `wasm32`, where it lets other tasks
+  on the one thread run between pieces; it does not run any faster there.
+- More spellings are found: decimal and hex HTML references with any number of leading
+  zeros and without their semicolon, `&AMP;` and HTML's other named references to ASCII
+  characters (`&commat;`, `&bsol;`, ...), `\xNN` and `\u{...}`. An answer that holds one of
+  these is now refused or redacted where it was passed before.
+- A test shows that error text with a backtick inside the value is scrubbed.
+
+
 Added an OAuth 2 client behind the `oauth` feature, off by default (ledger #4245): access
 tokens the egress door places, obtained and renewed through the host's transport. The
 protocol is `oauth2` 5.0.0 with default features off.
