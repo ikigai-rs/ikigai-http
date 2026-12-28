@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Added HTTP Message Signatures (RFC 9421) and `Content-Digest` (RFC 9530), behind the new
+`http-signatures` feature, off by default (ledger #4249). The protocol is `httpsig` 0.0.27's;
+the private key stays in ikigai-sign, which signs the base through `urn:sign:raw` (0.7.2).
+
+- `signatures::sign` signs with `ed25519` or `ecdsa-p256-sha256`; `signatures::verify`
+  checks a received message. Both follow one rule: cover `@method`, `@target-uri`, and
+  `content-digest` when there is a body; carry `created`, `expires`, `nonce`, `keyid`, `alg`.
+- `verify` refuses a changed body, a missing covered component, an expired signature, an
+  `alg` that does not match the key, and an unknown `keyid`. It takes `now` from the caller
+  and holds only public keys, so a `keyid` never finds an HMAC key.
+- `DigestingReader` computes `Content-Digest` while the body streams.
+
 Changed: the egress door refuses headers that change a request's method or address
 (ledger #5345). A rule judges the method, host, port and path, and some servers let a
 header replace the method or the path, so the secret could be used for what the rule does

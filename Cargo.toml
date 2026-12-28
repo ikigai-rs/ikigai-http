@@ -13,6 +13,8 @@ categories = ["web-programming::http-client", "wasm"]
 
 [features]
 pkce = ["dep:sha2"]
+# HTTP Message Signatures (RFC 9421) and Content-Digest (RFC 9530), ledger #4249. Off by default.
+http-signatures = ["dep:httpsig", "dep:sha2"]
 
 [dependencies]
 # 0.2.6 supplies stale offers, origin validators, and revalidated answers; 0.2.7
@@ -63,6 +65,13 @@ serde_json = "1.0.157"
 # so it never reads the system time zone and stays wasm-clean.
 time = { version = "0.3.47", default-features = false, features = ["std", "parsing", "formatting"] }
 
+# RFC 9421 (`src/signatures.rs`, feature `http-signatures`), provisional per
+# docs/research/http-security-libraries.md. 0.0.27 exactly: a 0.0.x caret is an exact pin
+# anyway, and it calls itself a work in progress. Default features off (they only add
+# `tracing`). Advisories re-read 2026-12-27: GHSA advisories on httpsig-rs name older
+# releases; none names 0.0.27.
+httpsig = { version = "=0.0.27", default-features = false, optional = true }
+
 [dev-dependencies]
 futures = "0.3"
 # The module recipe as one test (`tests/conformance.rs`), including BODIES
@@ -73,3 +82,6 @@ ikigai-conformance = "0.16.0"
 # ikigai-secret's read. 0.6.0 is the release on core 0.5 and the one the design's facts
 # were read at; no advisory names ikigai-secret (RustSec advisory-db read 2026-12-27).
 ikigai-secret = "0.6.0"
+# RFC 9421 vectors signed through `urn:sign:raw` (`tests/signature_vectors.rs`); 0.7.2 is the
+# first release with bare signature bytes (ledger #4248).
+ikigai-sign = "0.7.2"
