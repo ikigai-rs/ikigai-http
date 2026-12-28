@@ -25,6 +25,17 @@ protocol is `oauth2` 5.0.0 with default features off.
 - `egress::SecretSource` gains `obtain`, an async method with a default that calls `get`,
   and the door reads secrets through it; `egress::Unobtained` is its error. Existing
   `SecretSource` implementations compile unchanged.
+- A token request belongs to the client, not to the caller who started it: a caller who
+  hangs up during a renewal leaves it for the next caller to carry on, so a rotated refresh
+  token is never lost that way and the client is not stopped for it.
+- A token endpoint that answers 429 or a 5xx is said to be busy or failing (`Unavailable`,
+  with the status), whatever its body; with a `Retry-After`, no request is made before then,
+  for at most five minutes.
+- `TokenSource::forget(name)` drops a held access token, so the next use asks again: a host
+  calls it after the API answers 401 for a revoked token or after another person signs in.
+- A refresh token answered with `invalid_grant` "is no longer accepted: it expired, was
+  revoked, or was used twice". A refusal for the client secret's rule names the client id's
+  form encoding when it differs from the client id.
 
 Changed: the egress door refuses headers that change a request's method or address
 (ledger #5345). A rule judges the method, host, port and path, and some servers let a

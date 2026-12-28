@@ -100,11 +100,15 @@ pub enum Mode {
     Rotate { expires_in: u64 },
     /// The refresh grant without rotation: the answer carries no refresh token.
     NoRotate { expires_in: u64 },
+    /// A busy or failing server: this status, an HTML body that echoes every value the
+    /// server knows, and a `Retry-After` when given.
+    Busy(u16, Option<&'static str>),
 }
 
 pub struct Server {
     mode: Mode,
     slow: bool,
+    late: usize,
     down_once: AtomicBool,
     pub client_secret: Mutex<String>,
     issued: Mutex<Vec<String>>,
@@ -121,6 +125,7 @@ impl Server {
         Server {
             mode,
             slow: false,
+            late: 0,
             down_once: AtomicBool::new(false),
             client_secret: Mutex::new(String::new()),
             issued: Mutex::default(),
@@ -159,6 +164,16 @@ impl Server {
     pub fn slow(mut self) -> Self {
         self.slow = true;
         self
+    }
+    /// Answer each token request (spending a refresh token, issuing a token), then be
+    /// pending for `polls` polls before the answer returns: a caller dropped after one
+    /// poll never reads it, and callers polled meanwhile are still waiting.
+    pub fn late(mut self, polls: usize) -> Self {
+        self.late = polls;
+        self
+    }
+    pub fn busy(status: u16, retry_after: Option<&'static str>) -> Self {
+        Self::with_mode(Mode::Busy(status, retry_after))
     }
     /// The first token request fails at the transport.
     pub fn down_once(self) -> Self {
@@ -239,6 +254,16 @@ impl Server {
                 )],
                 body: Vec::new().into(),
             },
+            Mode::Busy(status, retry_after) => HttpResponse {
+                status: *status,
+                headers: [("Content-Type".to_string(), "text/html".to_string())]
+                    .into_iter()
+                    .chain(retry_after.map(|v| ("Retry-After".to_string(), v.to_string())))
+                    .collect(),
+                body: format!("<html><p>Service Unavailable {echo}</p></html>")
+                    .into_bytes()
+                    .into(),
+            },
             Mode::Garbage => HttpResponse {
                 status: 200,
                 headers: vec![("Content-Type".into(), "text/html".into())],
@@ -296,6 +321,9 @@ impl HttpTransport for Server {
             }
             let answer = self.token_answer(&request);
             self.token_requests.lock().unwrap().push(request);
+            for _ in 0..self.late {
+                YieldOnce(false).await;
+            }
             return answer;
         }
         if request.url.starts_with(API_URL) {

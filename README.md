@@ -522,11 +522,33 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
 ```
 
 - **Grants in this build:** client credentials, and refresh token with rotation. The device
-  grant (RFC 8628) and the authorization code grant with PKCE are not built yet. There is no
-  implicit and no password grant (RFC 9700), and there will be none.
+  grant (RFC 8628) and the authorization code grant with PKCE are not built yet; they have an
+  item of their own. There is no implicit and no password grant (RFC 9700), and there will be
+  none.
+- **The client secret's egress rule.** The client secret is sent only where exactly one rule
+  lets it go: `{"authorization": "basic", "user": "<client id>"}`, `POST`, the token
+  endpoint's host and path. The rule's `user` must hold the client id **in form encoding**,
+  as RFC 6749 section 2.3.1 has it sent: `a b` is `a+b`, `a@b` is `a%40b`. When no rule
+  matches and the form differs from the client id, the refusal names the form. **Never grant a
+  caller the use of a client secret** (`urn:cap:secret:use:<client secret>`): through the door
+  that caller could ask the token endpoint themselves and read the access token in its answer.
+  The rule is for the token source alone.
 - **Renewal.** A token is renewed one minute before its `expires_in` (at most half its
   lifetime; `TokenClient::with_renew_before`), and one without `expires_in` is kept five
   minutes (`with_assumed_lifetime`). However many callers ask at once, one request is made.
+  A request, once started, belongs to the client, not to the caller who started it: a caller
+  who hangs up (a timeout, a closed connection) leaves it for the next caller to carry on, so a
+  refresh token the server rotated is still stored. Nothing is spawned.
+- **A busy token endpoint.** A 429 or any 5xx, whatever its body, answers `Unavailable`:
+  the token endpoint is busy or failing (with the status), try again later. With a
+  `Retry-After`, no use asks again before then, for at most five minutes; each use in between
+  answers the same sentence and sends nothing.
+- **Dropping a held token: `TokenSource::forget(name)`.** The client keeps a token until
+  shortly before it expires. A host calls `forget` when the API answers 401 because the token
+  was revoked, and after a different person signs in (with their refresh token in the store),
+  so the next use asks the token endpoint again. It never touches the refresh token, and does
+  not start a stopped client (`resume` does). The door does not call it by itself on a 401:
+  a caller could then cause token requests at will.
 - **Refresh tokens are the host's to keep.** A host provides a `RefreshTokenStore`: `read`, and
   `replace(name, old, new)`, which replaces the old token with the new one in one step only if
   it is still the old one. `MemoryRefreshTokenStore` keeps tokens in memory. **Without a
@@ -534,11 +556,21 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
   again, which the server has already seen used, so the server refuses it, the client stops,
   and a person must sign in again. A durable store's `replace` must be atomic (a
   compare-and-swap in one transaction).
-- **A reused refresh token stops the client.** When the server refuses a refresh token
-  (`invalid_grant`), or another user of the store replaced it meanwhile, the client treats it
-  as a compromise: every use answers `Conflict` with a sentence that says a person must sign in
-  again and should revoke the client's tokens if they did not expect this. After a person signs
-  in and the host stores the new refresh token, `TokenSource::resume` starts the client again.
+- **Only one process may refresh a given refresh token.** Two processes sharing one refresh
+  token can both send it at the same moment; the server sees the second use as a reuse,
+  refuses it, and may revoke the token. `replace` finds out the other process won only after
+  both were sent. Give each process its own sign-in, or let one process alone refresh.
+- **A refresh token no longer accepted stops the client.** When the server answers
+  `invalid_grant`, the sentence says the refresh token "is no longer accepted: it expired, was
+  revoked, or was used twice" (RFC 6749 gives that answer for all three). When another user of
+  the store replaced it meanwhile, the sentence says so. Either way every use answers
+  `Conflict` with a sentence that says a person must sign in again and should revoke the
+  client's tokens if they did not expect this. After a person signs in and the host stores the
+  new refresh token, `TokenSource::resume` starts the client again.
+- **A lost answer can still stop the client.** If the connection breaks after the server
+  rotated the refresh token but before its answer arrived, the new refresh token is never
+  seen and the old one is spent: the next refresh is refused, the client stops, and a person
+  signs in again.
 - **Refused:** a token type other than Bearer; a server that requires DPoP (RFC 9449), with a
   sentence that says so (DPoP is ledger #4247); an egress rule that would put the token in a
   query parameter (RFC 9700 keeps access tokens out of URLs).

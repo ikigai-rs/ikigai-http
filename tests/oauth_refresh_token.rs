@@ -28,10 +28,10 @@ const RULES: &[&str] = &[
 ];
 
 const STOPPED: &str = "conflict: the refresh token for urn:secret:billing-api at \
-    auth.example.com/oauth/token may have been used twice (the authorization server refused \
-    it), so it is treated as compromised and the client has stopped; a person must sign in \
-    again to grant a new refresh token, and should revoke this client's tokens at the \
-    authorization server if they did not expect this";
+    auth.example.com/oauth/token is no longer accepted: it expired, was revoked, or was used \
+    twice, so the client has stopped; a person must sign in again to grant a new refresh \
+    token, and should revoke this client's tokens at the authorization server if they did \
+    not expect this";
 
 /// A harness whose client refreshes from `store`, the server accepting `initial` once.
 fn harness(server: Server, store: Arc<dyn RefreshTokenStore>, confidential: bool) -> Harness {

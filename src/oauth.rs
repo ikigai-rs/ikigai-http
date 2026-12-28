@@ -31,19 +31,33 @@
 //! as the Basic password of this client's id, allowing `POST` to the token endpoint's
 //! host, port and path. That is the check the door makes before it places a secret.
 //!
+//! The rule's `user` holds the client id **in form encoding**, as the library sends it
+//! (RFC 6749 section 2.3.1): `a b` is `a+b`, `a@b` is `a%40b`. A refusal names that form
+//! when it differs from the client id.
+//!
+//! **Never grant a caller the use of a client secret** (`urn:cap:secret:use:<client
+//! secret>`): through the door they could ask the token endpoint themselves and read the
+//! access token in its answer. The client secret's rule is for this module alone.
+//!
 //! ## Grants
 //!
 //! - [`Grant::ClientCredentials`] (RFC 6749 section 4.4).
 //! - [`Grant::RefreshToken`] (RFC 6749 section 6), with rotation: the refresh token lives
 //!   in a [`RefreshTokenStore`] the host provides, and a new one the server answers
 //!   replaces the old one in one step ([`RefreshTokenStore::replace`]). A refresh token
-//!   the server refuses (`invalid_grant`), or one another user of the store replaced
-//!   while this client was using it, is treated as a reuse and so as a compromise: the
-//!   client stops, and every use answers a sentence saying a person must sign in again,
-//!   until the host calls [`TokenSource::resume`].
+//!   the server no longer accepts (`invalid_grant`: RFC 6749 gives that answer for one
+//!   that expired, was revoked or was used twice), or one another user of the store
+//!   replaced while this client was using it, stops the client: every use answers a
+//!   sentence saying a person must sign in again, until the host calls
+//!   [`TokenSource::resume`].
+//!
+//! A lost answer can still stop the client: when the connection breaks after the server
+//! rotated the refresh token but before its answer arrived, the new refresh token is
+//! never seen, the old one is spent, and the next refresh is refused. A person then signs
+//! in again. (A caller who hangs up does not cause this: see Renewal.)
 //!
 //! The device grant (RFC 8628) and the authorization code grant with PKCE are not in this
-//! build. There is no implicit and no password grant (RFC 9700 sections 2.1.2 and 2.4),
+//! build; they have an item of their own. There is no implicit and no password grant (RFC 9700 sections 2.1.2 and 2.4),
 //! and none will be added.
 //!
 //! ## Where a refresh token is kept
@@ -54,13 +68,32 @@
 //! refuses it and the client stops. A host that must survive a restart provides a
 //! durable store whose `replace` is atomic (a compare-and-swap in one transaction).
 //!
+//! **Only one process may refresh a given refresh token.** Two processes that share one
+//! can both send it at the same moment; the server sees the second use as a reuse,
+//! refuses it, and may revoke both. `replace` detects that the other process won, but
+//! only after both requests were sent.
+//!
 //! ## Renewal
 //!
 //! A token is renewed [`TokenClient::renew_before`] ahead of its `expires_in` (one minute
 //! by default, at most half the token's lifetime). A token answered without `expires_in`
 //! is kept for [`TokenClient::assumed_lifetime`] (five minutes by default). One request is
-//! made however many callers ask at once: each client's state sits behind one
-//! asynchronous lock, and a caller that waited finds the token its predecessor obtained.
+//! made however many callers ask at once.
+//!
+//! A token request, once started, belongs to the client and not to the caller who started
+//! it: it is kept in the client's state, every caller awaits the same one, and a caller
+//! who hangs up (a timeout, a closed connection) leaves it for the next caller to carry
+//! on. So a refresh token the server rotated is stored even when the caller who asked is
+//! gone. Nothing is spawned; the crate has no runtime.
+//!
+//! A token endpoint that answers 429 or a 5xx is busy or failing, whatever its body says:
+//! the use answers `Unavailable` saying so, with the status. When the answer has a
+//! `Retry-After`, no use asks again before then (at most five minutes): each answers the
+//! same sentence and sends nothing.
+//!
+//! When the API answers 401 because a token was revoked, or after another person signed
+//! in, the host calls [`TokenSource::forget`]: the held token is dropped and the next use
+//! asks again. The door never calls it by itself.
 //!
 //! ## What this client refuses
 //!
@@ -79,7 +112,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::lock::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures_util::future::{FutureExt, Shared};
 use ikigai_core::{Clock, Error, Result, Time};
 use oauth2::basic::{BasicClient, BasicErrorResponseType, BasicTokenType};
 use oauth2::{
@@ -133,9 +168,15 @@ impl fmt::Debug for Grant {
     }
 }
 
-/// Where a refresh token is kept: the host's seam. Both methods are called with the
-/// client's lock held, so one [`TokenSource`] never calls them concurrently for a name;
-/// two sources (two processes) sharing a durable store may.
+/// Where a refresh token is kept: the host's seam. One [`TokenSource`] runs at most one
+/// token request per client at a time, so it never calls these concurrently for a name.
+///
+/// **Only one process may refresh a given refresh token.** Two sources (two processes)
+/// sharing a durable store may call these concurrently, and both may send the same
+/// refresh token at the same moment before either `replace` runs; a server with reuse
+/// detection then refuses the second and may revoke the token family. `replace` catches
+/// that the other one won, but only after both were sent. Give each process its own
+/// refresh token (its own sign-in), or let one process alone refresh it.
 pub trait RefreshTokenStore: Send + Sync {
     /// The refresh token named `name`, or `None` when there is none.
     fn read(&self, name: &str) -> Result<Option<Secret>>;
@@ -311,23 +352,56 @@ impl TokenClient {
 // The token source
 // ---------------------------------------------------------------------------------
 
+/// The longest a `Retry-After` from the token endpoint holds the client back.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// What a token request ends with: the token and when to renew it, or why there is none.
+type Outcome = std::result::Result<(Vec<u8>, Time), Failed>;
+
+/// A running token request. It owns everything it needs, so it does not belong to the
+/// caller who started it: a caller who hangs up leaves it in the client's state, and the
+/// next caller polls it on from where it stopped. No runtime is needed, and none is used.
+type Renewal = Shared<Pin<Box<dyn Future<Output = Outcome> + Send>>>;
+
 /// What a client holds between requests.
 enum State {
     /// No token yet, or the last one was dropped.
     Empty,
     /// A token, handed out until `renew_at` on the clock.
     Held { token: Vec<u8>, renew_at: Time },
-    /// The client stopped: a refresh token was reused. Every use answers this error
-    /// until [`TokenSource::resume`].
+    /// A token request is running. `id` tells this one from a later one; `keep` is
+    /// false once [`TokenSource::forget`] was called while it ran, so its token is
+    /// handed to the callers already waiting but not held.
+    Renewing {
+        renewal: Renewal,
+        id: u64,
+        keep: bool,
+    },
+    /// The token endpoint was busy and asked, by `Retry-After`, not to be asked again
+    /// before `until`. Every use until then answers `error` and sends nothing.
+    Waiting { until: Time, error: Error },
+    /// The client stopped: a refresh token is no longer accepted. Every use answers this
+    /// error until [`TokenSource::resume`].
     Stopped(Error),
 }
 
 /// Why a token request gave no token.
+#[derive(Clone)]
 enum Failed {
     /// Nothing changed; the next use asks again.
     Retry(Error),
+    /// The token endpoint is busy: no use asks again before this time.
+    Wait(Error, Time),
     /// The client stops.
     Stop(Error),
+}
+
+impl Failed {
+    fn into_error(self) -> Error {
+        match self {
+            Failed::Retry(error) | Failed::Wait(error, _) | Failed::Stop(error) => error,
+        }
+    }
 }
 
 impl From<Error> for Failed {
@@ -337,8 +411,27 @@ impl From<Error> for Failed {
 }
 
 struct Managed {
-    client: TokenClient,
-    state: Mutex<State>,
+    client: Arc<TokenClient>,
+    state: std::sync::Mutex<State>,
+    renewals: AtomicU64,
+}
+
+impl Managed {
+    /// The state. It is never held across an `await`, so a poisoned lock only means a
+    /// caller panicked between two plain assignments; the state is still whole.
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// What a token request needs, shared by the source and every running request.
+struct Env {
+    inner: Arc<dyn SecretSource>,
+    transport: Arc<dyn HttpTransport>,
+    rules: Arc<dyn RuleStore>,
+    clock: Arc<dyn Clock>,
 }
 
 /// The [`SecretSource`] that obtains OAuth 2 access tokens: mount it as the door's secret
@@ -350,10 +443,7 @@ struct Managed {
 /// URL), and a clock. A test moves the clock; a native host passes
 /// `ikigai_core::SystemClock`, a browser host a `Date.now()` clock.
 pub struct TokenSource {
-    inner: Arc<dyn SecretSource>,
-    transport: Arc<dyn HttpTransport>,
-    rules: Arc<dyn RuleStore>,
-    clock: Arc<dyn Clock>,
+    env: Arc<Env>,
     clients: BTreeMap<String, Managed>,
 }
 
@@ -375,10 +465,12 @@ impl TokenSource {
         clock: Arc<dyn Clock>,
     ) -> Self {
         TokenSource {
-            inner,
-            transport,
-            rules,
-            clock,
+            env: Arc::new(Env {
+                inner,
+                transport,
+                rules,
+                clock,
+            }),
             clients: BTreeMap::new(),
         }
     }
@@ -390,41 +482,77 @@ impl TokenSource {
         self.clients.insert(
             name,
             Managed {
-                client,
-                state: Mutex::new(State::Empty),
+                client: Arc::new(client),
+                state: std::sync::Mutex::new(State::Empty),
+                renewals: AtomicU64::new(0),
             },
         );
         self
     }
 
-    fn now(&self) -> Time {
-        self.clock.now()
-    }
-
     /// The token for `name`, obtained or renewed when it has to be.
+    ///
+    /// A token request, once started, is the client's and not this caller's: it sits in
+    /// the client's state, every caller awaits the same one, and a caller who hangs up
+    /// (a timeout, a closed connection) leaves it to the next. So a refresh token the
+    /// server rotated is stored whoever reads the answer, and one request is made however
+    /// many callers ask.
     async fn token(&self, name: &str, managed: &Managed) -> Result<Secret> {
-        self.refuse_query_placement(name)?;
-        let mut state = managed.state.lock().await;
-        match &*state {
-            State::Held { token, renew_at } if self.now() < *renew_at => {
-                return Ok(Secret::new(token.clone()));
+        self.env.refuse_query_placement(name)?;
+        let (renewal, id) = {
+            let mut state = managed.state();
+            let now = self.env.now();
+            match &*state {
+                State::Held { token, renew_at } if now < *renew_at => {
+                    return Ok(Secret::new(token.clone()));
+                }
+                State::Waiting { until, error } if now < *until => return Err(error.clone()),
+                State::Stopped(error) => return Err(error.clone()),
+                State::Renewing { renewal, id, .. } => (renewal.clone(), *id),
+                _ => {
+                    let env = self.env.clone();
+                    let client = managed.client.clone();
+                    let owned = name.to_string();
+                    let request: Pin<Box<dyn Future<Output = Outcome> + Send>> =
+                        Box::pin(async move { env.request(&owned, &client).await });
+                    let renewal = request.shared();
+                    let id = managed.renewals.fetch_add(1, Ordering::Relaxed);
+                    *state = State::Renewing {
+                        renewal: renewal.clone(),
+                        id,
+                        keep: true,
+                    };
+                    (renewal, id)
+                }
             }
-            State::Stopped(error) => return Err(error.clone()),
-            _ => {}
+        };
+        let outcome = renewal.await;
+        {
+            // The first caller to see the outcome records it; the rest find it recorded.
+            let mut state = managed.state();
+            if let State::Renewing {
+                id: current, keep, ..
+            } = &*state
+            {
+                if *current == id {
+                    *state = match &outcome {
+                        Ok((token, renew_at)) if *keep => State::Held {
+                            token: token.clone(),
+                            renew_at: *renew_at,
+                        },
+                        Ok(_) | Err(Failed::Retry(_)) => State::Empty,
+                        Err(Failed::Wait(error, until)) => State::Waiting {
+                            until: *until,
+                            error: error.clone(),
+                        },
+                        Err(Failed::Stop(error)) => State::Stopped(error.clone()),
+                    };
+                }
+            }
         }
-        *state = State::Empty;
-        match self.request(name, &managed.client).await {
-            Ok((token, renew_at)) => {
-                let answer = Secret::new(token.clone());
-                *state = State::Held { token, renew_at };
-                Ok(answer)
-            }
-            Err(Failed::Retry(error)) => Err(error),
-            Err(Failed::Stop(error)) => {
-                *state = State::Stopped(error.clone());
-                Err(error)
-            }
-        }
+        outcome
+            .map(|(token, _)| Secret::new(token))
+            .map_err(Failed::into_error)
     }
 
     /// Start a stopped client again, after a person signed in and the host put a new
@@ -435,11 +563,43 @@ impl TokenSource {
         let Some(managed) = self.clients.get(name) else {
             return false;
         };
-        let mut state = managed.state.lock().await;
+        let mut state = managed.state();
         if matches!(*state, State::Stopped(_)) {
             *state = State::Empty;
         }
         true
+    }
+
+    /// Drop the access token held for `name`, so the next use asks the token endpoint
+    /// again. Answers `false` when no client has this name.
+    ///
+    /// A host calls it when the API answered 401 because the token was revoked, and after
+    /// a different person signed in (with [`RefreshTokenStore`] holding their refresh
+    /// token): until then the held token stays in use until it expires. The door never
+    /// calls it by itself on a 401, since a caller could then cause token requests at will.
+    ///
+    /// It never touches the refresh token, does not start a stopped client
+    /// ([`TokenSource::resume`] does), and does not end a `Retry-After` wait. A token
+    /// request already running finishes, so a refresh token it rotates is still stored,
+    /// but the token it brings is not held.
+    pub async fn forget(&self, name: &str) -> bool {
+        let name = name.trim_start_matches("urn:secret:");
+        let Some(managed) = self.clients.get(name) else {
+            return false;
+        };
+        let mut state = managed.state();
+        match &mut *state {
+            State::Held { .. } => *state = State::Empty,
+            State::Renewing { keep, .. } => *keep = false,
+            State::Empty | State::Waiting { .. } | State::Stopped(_) => {}
+        }
+        true
+    }
+}
+
+impl Env {
+    fn now(&self) -> Time {
+        self.clock.now()
     }
 
     /// RFC 9700 section 2.5: no access token in a URL. A rule that would put it in one
@@ -504,14 +664,22 @@ impl TokenSource {
         match covering.as_slice() {
             [_] => {}
             [] => {
+                // The library sends the client id form-encoded (RFC 6749 section 2.3.1), so
+                // that is what a rule's user must hold; say so when it differs.
+                let form = if user == client.client_id {
+                    String::new()
+                } else {
+                    format!(" (a rule's user holds the client id in form encoding, here {user})")
+                };
                 return Err(Error::Denied(
                     format!(
                         "no egress rule lets {reference} be sent as the Basic password of client \
-                         {} with {to}, so no access token was obtained for urn:secret:{name}",
+                         {} with {to}{form}, so no access token was obtained for \
+                         urn:secret:{name}",
                         client.client_id
                     )
                     .into(),
-                ))
+                ));
             }
             [first, second, ..] => {
                 return Err(Error::Conflict(format!(
@@ -563,6 +731,7 @@ impl TokenSource {
         let http = Wire {
             transport: self.transport.clone(),
             token_url: client.token_url.clone(),
+            clock: self.clock.clone(),
         };
         let response =
             match client.grant {
@@ -582,7 +751,7 @@ impl TokenSource {
                         .add_scopes(scopes)
                         .request_async(&http)
                         .await
-                        .map_err(|e| Failed::Retry(refused(name, client, e)))?
+                        .map_err(|e| self.failed(name, client, e))?
                 }
                 Grant::RefreshToken {
                     ref store,
@@ -618,13 +787,9 @@ impl TokenSource {
                             RequestTokenError::ServerResponse(ref answer)
                                 if *answer.error() == BasicErrorResponseType::InvalidGrant =>
                             {
-                                Failed::Stop(reused(
-                                    name,
-                                    client,
-                                    "the authorization server refused it",
-                                ))
+                                Failed::Stop(not_accepted(name, client))
                             }
-                            other => Failed::Retry(refused(name, client, other)),
+                            other => self.failed(name, client, other),
                         })?;
                     // The old token is spent once the server answered: store the new one
                     // before anything else can refuse this answer.
@@ -674,6 +839,33 @@ impl TokenSource {
         let token = response.access_token().secret().as_bytes().to_vec();
         Ok((token, renew_at))
     }
+
+    /// A failed token request: a busy endpoint holds callers back until its `Retry-After`
+    /// (at most [`MAX_RETRY_AFTER`]); anything else is retried on the next use.
+    fn failed(
+        &self,
+        name: &str,
+        client: &TokenClient,
+        error: RequestTokenError<WireError, StandardErrorResponse<BasicErrorResponseType>>,
+    ) -> Failed {
+        let wait = match &error {
+            RequestTokenError::Request(WireError::Busy { wait, .. }) => *wait,
+            _ => None,
+        };
+        let error = refused(name, client, error);
+        match wait {
+            Some(wait) if !wait.is_zero() => {
+                let wait = wait.min(MAX_RETRY_AFTER);
+                let until = Time(
+                    self.now()
+                        .0
+                        .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+                );
+                Failed::Wait(error, until)
+            }
+            _ => Failed::Retry(error),
+        }
+    }
 }
 
 #[async_trait]
@@ -684,22 +876,19 @@ impl SecretSource for TokenSource {
     /// host's source's.
     fn get(&self, name: &str) -> Result<Option<Secret>> {
         let Some(managed) = self.clients.get(name) else {
-            return self.inner.get(name);
+            return self.env.inner.get(name);
         };
-        let Some(state) = managed.state.try_lock() else {
-            return Ok(None);
-        };
+        let now = self.env.now();
+        let state = managed.state();
         Ok(match &*state {
-            State::Held { token, renew_at } if self.now() < *renew_at => {
-                Some(Secret::new(token.clone()))
-            }
+            State::Held { token, renew_at } if now < *renew_at => Some(Secret::new(token.clone())),
             _ => None,
         })
     }
 
     async fn obtain(&self, name: &str) -> std::result::Result<Option<Secret>, Unobtained> {
         let Some(managed) = self.clients.get(name) else {
-            return self.inner.obtain(name).await;
+            return self.env.inner.obtain(name).await;
         };
         self.token(name, managed)
             .await
@@ -711,6 +900,19 @@ impl SecretSource for TokenSource {
 // ---------------------------------------------------------------------------------
 // Errors, in words, without any part of the answer
 // ---------------------------------------------------------------------------------
+
+/// The server answered `invalid_grant` to a refresh token. RFC 6749 section 5.2 gives that
+/// answer for a token that expired or was revoked as well as for one used twice, so the
+/// sentence says all three.
+fn not_accepted(name: &str, client: &TokenClient) -> Error {
+    Error::Conflict(format!(
+        "the refresh token for urn:secret:{name} at {} is no longer accepted: it expired, was \
+         revoked, or was used twice, so the client has stopped; a person must sign in again to \
+         grant a new refresh token, and should revoke this client's tokens at the \
+         authorization server if they did not expect this",
+        client.endpoint()
+    ))
+}
 
 /// A refresh token was used twice, or may have been: `why` says how it was found.
 fn reused(name: &str, client: &TokenClient, why: &str) -> Error {
@@ -801,6 +1003,9 @@ enum WireError {
     Redirect(u16),
     /// The answer was larger than [`MAX_TOKEN_RESPONSE_BYTES`] or could not be read.
     Body,
+    /// The endpoint answered 429 or a 5xx: it is busy or failing, whatever its body says.
+    /// `wait` is its `Retry-After`, when it gave one that reads.
+    Busy { status: u16, wait: Option<Duration> },
 }
 
 impl fmt::Display for WireError {
@@ -830,6 +1035,12 @@ impl WireError {
                     .into(),
                 )
             }
+            WireError::Busy { status, .. } => {
+                return Error::Unavailable(format!(
+                    "the token endpoint {endpoint} is busy or failing (HTTP {status}), so no \
+                     access token was obtained for urn:secret:{name}; try again later"
+                ))
+            }
             WireError::Unreachable => "could not be reached",
             WireError::Body => "answered more than a token response holds, or it could not be read",
         };
@@ -843,6 +1054,8 @@ impl WireError {
 struct Wire {
     transport: Arc<dyn HttpTransport>,
     token_url: Url,
+    /// To read a `Retry-After` given as an HTTP date.
+    clock: Arc<dyn Clock>,
 }
 
 type WireFuture<'c> =
@@ -884,6 +1097,16 @@ impl Wire {
             .map_err(|_| WireError::Unreachable)?;
         if (300..400).contains(&answer.status) {
             return Err(WireError::Redirect(answer.status));
+        }
+        if matches!(answer.status, 429 | 500..=599) {
+            // The body is not read: an HTML error page says nothing a person can use here.
+            let wait = answer
+                .header("retry-after")
+                .and_then(|value| crate::status::retry_after(value, Some(self.clock.now())));
+            return Err(WireError::Busy {
+                status: answer.status,
+                wait,
+            });
         }
         let status = answer.status;
         let content_type = answer.header("content-type").map(str::to_string);
