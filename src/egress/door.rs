@@ -2934,6 +2934,16 @@ mod scan_tests {
         ] {
             assert!(needles.found_in(body.as_bytes()), "{body}");
         }
+        // A reference to a character with more than three digits, such as the six of an
+        // emoji in decimal.
+        let long = Needles::of("k\u{20ac}\u{1f600}-key", None);
+        for body in [
+            "k&#8364;&#128512;-key",
+            "k&#x20AC;&#x1F600;-key",
+            "k&#8364&#0000128512-key",
+        ] {
+            assert!(long.found_in(body.as_bytes()), "{body}");
+        }
         // U+20AC is beyond `\xNN` as a code point; `\xAC` alone is `¬`.
         assert!(!needles.found_in(b"caf\\xe9-\\xac-key"));
     }
