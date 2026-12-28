@@ -311,6 +311,8 @@ pub mod base64;
 pub mod body;
 pub mod conneg;
 pub mod egress;
+#[cfg(feature = "oauth")]
+pub mod oauth;
 #[cfg(feature = "pkce")]
 pub mod pkce;
 pub mod precondition;

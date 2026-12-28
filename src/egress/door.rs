@@ -128,7 +128,7 @@ impl Secret {
         Secret(bytes)
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }
 }
@@ -151,9 +151,62 @@ impl fmt::Debug for Secret {
 ///
 /// An error from `get` is reported as "the secret store could not be read" and its text
 /// is dropped, since the door cannot know what it holds.
+///
+/// The door reads through [`SecretSource::obtain`], which a source may override when a
+/// value has to be fetched before it can be handed over (the OAuth 2 client, behind the
+/// `oauth` feature, obtains and renews an access token there). Its default calls `get`,
+/// so a source that only implements `get` needs nothing else, and no `#[async_trait]`.
+#[async_trait]
 pub trait SecretSource: Send + Sync {
     /// The secret named `name` (without `urn:secret:`), or `None` when it is absent.
     fn get(&self, name: &str) -> Result<Option<Secret>>;
+
+    /// The secret named `name`, obtained if it has to be: what the door calls at step 6.
+    /// The default answers [`SecretSource::get`], with any error reported as "the secret
+    /// store could not be read" and its text dropped.
+    async fn obtain(&self, name: &str) -> std::result::Result<Option<Secret>, Unobtained> {
+        self.get(name).map_err(|_| Unobtained::unreadable())
+    }
+}
+
+/// Why [`SecretSource::obtain`] has no value to hand over.
+///
+/// A source outside this crate can only answer [`Unobtained::unreadable()`], which the
+/// door reports without any text of the source's. The crate's own OAuth 2 client says
+/// in a sentence why it has no token (the authorization server refused, or the client
+/// stopped after a refresh token was reused); that sentence never holds a token, a
+/// client secret or any part of a token endpoint's answer.
+#[derive(Debug)]
+pub struct Unobtained(Unobtainable);
+
+#[derive(Debug)]
+enum Unobtainable {
+    Unreadable,
+    #[cfg_attr(not(feature = "oauth"), allow(dead_code))]
+    Said(Error),
+}
+
+impl Unobtained {
+    /// The store could not be read. The door says so and adds nothing else.
+    pub fn unreadable() -> Self {
+        Unobtained(Unobtainable::Unreadable)
+    }
+
+    /// A sentence this crate wrote, passed on by the door as it stands.
+    #[cfg_attr(not(feature = "oauth"), allow(dead_code))]
+    pub(crate) fn said(error: Error) -> Self {
+        Unobtained(Unobtainable::Said(error))
+    }
+
+    /// The error the door answers for `reference` (`urn:secret:NAME`).
+    fn into_error(self, reference: &str) -> Error {
+        match self.0 {
+            Unobtainable::Unreadable => Error::Endpoint(format!(
+                "the secret store could not be read for {reference}, so the request was not sent"
+            )),
+            Unobtainable::Said(error) => error,
+        }
+    }
 }
 
 /// What a use line says happened.
@@ -1448,13 +1501,9 @@ impl Door {
         let secret = self
             .seams
             .secrets
-            .get(&parsed.name)
-            .map_err(|_| {
-                Error::Endpoint(format!(
-                    "the secret store could not be read for {reference}, so the request was \
-                     not sent"
-                ))
-            })?
+            .obtain(&parsed.name)
+            .await
+            .map_err(|unobtained| unobtained.into_error(&reference))?
             .ok_or_else(|| {
                 // Not `NotFound`: no write the kernel sees creates a secret, so a miss
                 // here has no thread to hang a caught fallback from (core caches a

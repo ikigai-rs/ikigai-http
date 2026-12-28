@@ -13,6 +13,9 @@ categories = ["web-programming::http-client", "wasm"]
 
 [features]
 pkce = ["dep:sha2"]
+# The OAuth 2 client (`src/oauth.rs`, ledger #4245): access tokens the egress door
+# places, obtained and renewed through the host's transport. Off by default.
+oauth = ["dep:oauth2"]
 
 [dependencies]
 # 0.2.6 supplies stale offers, origin validators, and revalidated answers; 0.2.7
@@ -62,6 +65,15 @@ serde_json = "1.0.157"
 # `parsing` and `formatting` features are what `Rfc3339` needs; no local-offset feature,
 # so it never reads the system time zone and stays wasm-clean.
 time = { version = "0.3.47", default-features = false, features = ["std", "parsing", "formatting"] }
+
+# The OAuth 2 protocol (ledger #4245), chosen in docs/research/http-security-libraries.md.
+# Default features off: they bring reqwest, and every token request must go through the
+# host's `HttpTransport` and this crate's checks instead. No advisory names oauth2 (RustSec
+# advisory-db, GitHub's advisory database and the repository's own advisories, all read
+# 2026-12-27). Its chrono dependency is flagged unmaintained (RUSTSEC-2026-0543,
+# informational, no vulnerability). `^5.0.0` is `<6`. Builds for wasm32-unknown-unknown,
+# where it turns on getrandom 0.2's `js`.
+oauth2 = { version = "5.0.0", default-features = false, optional = true }
 
 [dev-dependencies]
 futures = "0.3"
