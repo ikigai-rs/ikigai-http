@@ -14,8 +14,9 @@
 //!    it is the whole `authorization=` value, a whole header value in `headers=`, or a
 //!    whole query parameter value (after percent-decoding) of an `https` `url`. Every
 //!    argument is searched for `urn:secret:`, so a reference anywhere else, a second
-//!    reference, a literal credential in the same position, `max_age=`, and a URL that is
-//!    not `https` are refused here.
+//!    reference, a literal credential in the same position, `max_age=`, a URL that is
+//!    not `https`, and a header in `headers=` that can change the method or the address
+//!    (`X-HTTP-Method-Override` and the others in `OVERRIDE_HEADERS`) are refused here.
 //! 2. `urn:cap:secret:use:<name>` (an exclusion `urn:cap:secret:use:-<name>` refuses it)
 //!    and a principal, before the rule store or the secret source is consulted
 //!    ([`Error::Denied`]). A caller without the grant gets the same answer whether or not
@@ -447,6 +448,66 @@ impl Parsed {
 const NO_RANGES: &str = "the egress door does not send a range request, because each part of \
      an answer could carry part of the credential past the scan";
 
+/// What an override header can change: the method a server acts with, or the address
+/// (the path) it acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Overrides {
+    Method,
+    Address,
+}
+
+impl Overrides {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Overrides::Method => "method",
+            Overrides::Address => "address",
+        }
+    }
+}
+
+/// Request headers that some servers obey in place of the request line, so a rule that
+/// judged the method and path would not be judging what the server does (ledger #5345).
+/// The door refuses each one in `headers=`, and a rule that places a secret in one is
+/// refused when written. Compared ignoring ASCII case, with `_` read as `-`, because CGI
+/// and the server interfaces built on it (WSGI, Rack, PHP's `$_SERVER`) spell both
+/// `HTTP_X_HTTP_METHOD_OVERRIDE`.
+///
+/// Not detected: a server's own custom override header, and an override in the query or
+/// the body (such as `_method`).
+pub(crate) const OVERRIDE_HEADERS: [(&str, Overrides); 5] = [
+    // Replaces a POST's method. Symfony's `Request::getMethod` obeys it by default
+    // (https://github.com/symfony/http-foundation/blob/v8.2.2/Request.php#L1327), as do
+    // Rack's `MethodOverride` and ASP.NET Core's `HttpMethodOverrideMiddleware` when
+    // installed (https://github.com/rack/rack/blob/v3.2.9/lib/rack/method_override.rb).
+    ("X-HTTP-Method-Override", Overrides::Method),
+    // Replaces a POST's method. Scalatra's `MethodOverride` obeys it
+    // (https://github.com/scalatra/scalatra/blob/v3.2.1/core/src/main/scala/org/scalatra/MethodOverride.scala#L13),
+    // and SharePoint's REST interface asks for PUT and MERGE through it
+    // (https://learn.microsoft.com/en-us/sharepoint/dev/sp-add-ins/complete-basic-operations-using-sharepoint-rest-endpoints).
+    ("X-HTTP-Method", Overrides::Method),
+    // Replaces a POST's method. Scalatra's `MethodOverride` (same source, L13) and Iris's
+    // `methodoverride` middleware obey it by default
+    // (https://github.com/kataras/iris/blob/v14.0.1/middleware/methodoverride/methodoverride.go#L96).
+    ("X-Method-Override", Overrides::Method),
+    // Replaces the path. WordPress's `wp_fix_server_vars` takes `REQUEST_URI` from it on
+    // IIS (https://github.com/WordPress/wordpress-develop/blob/7.2.0/src/wp-includes/load.php#L49-L51);
+    // Zend Framework 1 obeyed it always, and Symfony did until CVE-2018-14773.
+    ("X-Original-URL", Overrides::Address),
+    // Replaces the path. Yii2's `resolveRequestUri` reads it before `REQUEST_URI`, from
+    // a trusted host (https://github.com/yiisoft/yii2/blob/2.0.56/framework/web/Request.php#L1123-L1124),
+    // and WordPress on IIS reads it as it reads X-Original-URL (load.php#L52-L54).
+    ("X-Rewrite-URL", Overrides::Address),
+];
+
+/// The listed name and what it changes, when `header` is an override header.
+pub(crate) fn override_header(header: &str) -> Option<(&'static str, Overrides)> {
+    let spelled = header.replace('_', "-");
+    OVERRIDE_HEADERS
+        .iter()
+        .find(|(name, _)| spelled.eq_ignore_ascii_case(name))
+        .copied()
+}
+
 /// The arguments the door turns into request headers.
 const HEADER_ARGS: [&str; 4] = ["accept", "authorization", "content_type", "headers"];
 
@@ -668,6 +729,38 @@ fn parse(inv: &Invocation<'_>, method: Method) -> Result<Parsed> {
             "headers",
             format!("{header} is set from the URL by the transport and cannot be supplied"),
         ));
+    }
+    // A header that can replace the method or the path would let the secret be used
+    // for what the rule does not allow. Only its name is repeated, never its value.
+    if let Some((header, (listed, changes))) = headers
+        .iter()
+        .find_map(|(header, _)| Some((header, override_header(header)?)))
+    {
+        let what = changes.word();
+        let written = if header == listed {
+            String::new()
+        } else {
+            format!(" (written {header})")
+        };
+        let placed_here =
+            matches!(&found, Found::Header(target) if override_header(target).is_some());
+        // Only a rule stored before rules were checked for this can place a secret here.
+        let detail = if placed_here {
+            format!(
+                "the {listed} header{written} can make a server act on another {what} than \
+                 the one an egress rule judges, so the door never places a secret in it and \
+                 nothing was sent; an egress rule that places a secret there was written \
+                 before the door refused such rules, so rewrite any such rule to place \
+                 the secret in another header and send it there"
+            )
+        } else {
+            format!(
+                "the {listed} header{written} can make a server act on another {what} than \
+                 the one an egress rule judges, so nothing was sent; send the real {what} \
+                 instead, under an egress rule that allows it"
+            )
+        };
+        return Err(invalid("headers", detail));
     }
     // A literal credential in the position the reference fills would be sent beside it.
     let reference = format!("{SECRET_PREFIX}{name}");

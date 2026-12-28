@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+Changed: the egress door refuses headers that change a request's method or address
+(ledger #5345). A rule judges the method, host, port and path, and some servers let a
+header replace the method or the path, so the secret could be used for what the rule does
+not allow.
+
+- `urn:http:egress:*` refuses, with `InvalidArgument` on `headers`, a `headers=` line named
+  `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`, `X-Original-URL` or
+  `X-Rewrite-URL`, compared ignoring case and with `_` read as `-`. The refusal comes before
+  any rule or secret is read and before anything is sent; it names the header and the next
+  step (send the real method or address, under a rule that allows it), never the value.
+- `Rule::from_json` (and so a rule write or proposal) refuses a header placement in one of
+  these headers. `StoredRule::from_json` still reads such a rule back; the door refuses
+  each use of it with a sentence that says to rewrite the rule.
+- Not detected: a server's own custom override header, and an override in the query or
+  body (such as `_method`). The plain `urn:http:*` endpoints do not change.
+
 Added the egress door (ledger #3745), step 2 of the egress credential door
 (`docs/egress-credentials.md`): an agent sends `urn:secret:<name>` where a credential
 goes, and the door places the real value on the request at the wire. The value never

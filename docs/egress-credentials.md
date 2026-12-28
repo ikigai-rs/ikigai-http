@@ -133,10 +133,23 @@ The first review of PR 64 (2026-12-27) added these; each has a test in
 19. **`urn:cap:principal:*`** is declared on every door action (rework 10), as the rule
     writes declare it, so the catalog says a principal is needed; the door still checks the
     principal itself after the use grant.
-20. **A rule judges the request line only** (rework 11): the method, host, port and path.
-    A GET-only rule still lets the caller send `X-HTTP-Method-Override: DELETE` or
-    `X-Original-URL: /admin`, which some servers and proxies obey. The door does not refuse
-    them in this round; whether it should is the owner's decision.
+20. **Headers that change the method or address are refused** (ledger #5345, decided by the
+    owner on 2026-12-27; rework 11 had only documented the gap). A rule judges the request
+    line: the method, host, port and path. Some servers let a header replace one of them,
+    so the door refuses, with `InvalidArgument` and before any rule or secret is read or
+    anything is sent, a `headers=` line named `X-HTTP-Method-Override`, `X-HTTP-Method`,
+    `X-Method-Override` (each replaces the method), `X-Original-URL` or `X-Rewrite-URL`
+    (each replaces the path), compared ignoring case and with `_` read as `-`. The
+    refusal names the header and says to send the real method or address under a rule
+    that allows it; it never repeats the header's value. A rule that places a secret in
+    one of these headers is refused when written (`Rule::from_json`); one stored before
+    this reads back, and every use of it is refused with a sentence that says to rewrite
+    the rule. The list, with a server that obeys each name, is `OVERRIDE_HEADERS` in
+    `src/egress/door.rs`. The plain `urn:http:*` endpoints send these headers as before.
+    **Not detected:** a server's own custom override header, and an override in the query
+    or the body (such as `_method`, which Rails, Laravel and Spring's
+    `HiddenHttpMethodFilter` read from a form). A rule for an origin that honors one of
+    those still grants what it can reach.
 
 ## The problem
 

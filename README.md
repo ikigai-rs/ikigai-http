@@ -356,11 +356,18 @@ the agent, an error, the cache or a log.
   and only then the value. The rules are read once per call: every redirect hop is judged
   against the rule read at the start, so a rule removed while a call follows a redirect
   still covers that call.
-- **A rule judges the request line only:** the method, host, port and path. It does not
-  look at the other headers, so a GET-only rule still lets the caller send
-  `X-HTTP-Method-Override: DELETE` or `X-Original-URL: /admin`, which some servers obey.
-  Whether the door should refuse such headers is an open decision for the owner; until then,
-  a rule for an origin that honors them grants what those headers can reach.
+- **Headers that change the method or address are refused.** A rule judges the method,
+  host, port and path, and some servers let a header replace the method or the path. The
+  door refuses (`InvalidArgument`, before any rule or secret is read and before anything is
+  sent) a `headers=` line named `X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`, `X-Original-URL` or `X-Rewrite-URL`, in any case and with `_` for
+  `-`. The refusal names the header, never its value: send the real method or address
+  instead, under a rule that allows it. A rule that places a secret in one of these headers
+  is refused when written; one stored earlier is refused at each use, with a sentence that
+  says to rewrite it. The plain `urn:http:*` endpoints send these headers as before.
+  **Not detected:** a server's own custom override header, and an override in the query or
+  body (such as `_method`); a rule for an origin that honors one still grants what it can
+  reach.
 - **Placement.** Through `auth::bearer` and `auth::basic`, or as the header's value, or
   percent-encoded into its query parameter, leaving every other byte of the URL as written
   (empty pieces such as `a=1&&b=2` and a trailing `&` included). A
