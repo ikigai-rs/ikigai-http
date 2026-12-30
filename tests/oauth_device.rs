@@ -366,6 +366,53 @@ fn a_busy_token_endpoint_is_waited_for_until_its_retry_after() {
 }
 
 #[test]
+fn a_retry_after_is_kept_to_five_minutes() {
+    let (waits, result, h) = waits_for(answering(
+        &["busy:600", "issue"],
+        serde_json::json!({"expires_in": 900}),
+    ));
+    result.unwrap();
+    assert_eq!(waits, vec![300]);
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_retry_after_never_shortens_the_interval() {
+    // Busy doubles 5 to 10; a Retry-After of one second does not wait less.
+    let (waits, result, _) = waits_for(Server::signing_in(&["busy:1", "issue"]));
+    result.unwrap();
+    assert_eq!(waits, vec![10]);
+}
+
+#[test]
+fn a_retry_after_is_used_for_one_wait_only() {
+    let (waits, result, _) = waits_for(answering(
+        &["busy:40", "pending", "issue"],
+        serde_json::json!({"expires_in": 600}),
+    ));
+    result.unwrap();
+    assert_eq!(waits, vec![40, 10]);
+}
+
+#[test]
+fn the_client_scopes_are_asked_for_at_the_device_endpoint() {
+    let grant = Grant::RefreshToken {
+        store: Arc::new(MemoryRefreshTokenStore::new()),
+        name: "billing-refresh".into(),
+    };
+    let client = TokenClient::new(TOKEN_URL, CLIENT_ID, grant)
+        .unwrap()
+        .with_scopes(["invoices", "offline_access"]);
+    let (h, sign_in) = build(Server::signing_in(&[]), client);
+    block_on(sign_in.start_device()).unwrap();
+    let sent = h.server.device_requests.lock().unwrap()[0].clone();
+    assert_eq!(
+        form_value(&sent, "scope").as_deref(),
+        Some("invoices offline_access")
+    );
+}
+
+#[test]
 fn a_token_endpoint_down_until_the_end_says_so() {
     let (_, result, h) = waits_for(answering(
         &[
@@ -434,6 +481,35 @@ fn an_answer_beyond_the_stated_maximums_is_refused_before_it_is_used() {
             "text-direction character",
         ),
         (serde_json::json!({"user_code": "WDJB\nMJHT"}), "control"),
+        (serde_json::json!({"user_code": ""}), "empty"),
+        (
+            serde_json::json!({"user_code": "WDJB\u{061C}MJHT"}),
+            "text-direction",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{200E}MJHT"}),
+            "text-direction",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{200F}MJHT"}),
+            "text-direction",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{2066}MJHT"}),
+            "text-direction",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{2067}MJHT"}),
+            "text-direction",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{2068}MJHT"}),
+            "text-direction",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{2069}MJHT"}),
+            "text-direction",
+        ),
     ] {
         let (h, sign_in) = harness(
             answering(&[], fields),

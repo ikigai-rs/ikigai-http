@@ -14,7 +14,7 @@ use std::sync::{Arc, Barrier};
 
 use futures::executor::block_on;
 use ikigai_core::{Error, Result};
-use ikigai_http::egress::Secret;
+use ikigai_http::egress::{RuleStore, Secret};
 use ikigai_http::oauth::{
     Authorization, Grant, MemoryRefreshTokenStore, RefreshTokenStore, SignIn, TokenClient,
 };
@@ -576,4 +576,129 @@ fn http_and_rewritten_addresses_are_refused() {
     assert!(new()
         .with_authorization(AUTHORIZE_URL, "https://app.example.com/")
         .is_ok());
+}
+
+#[test]
+fn an_empty_state_in_the_address_matches_no_kept_one() {
+    let (h, sign_in) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
+    let auth = sign_in.authorize().unwrap();
+    let back = browser(&h, &auth, None);
+    let code = param(&back, "code");
+    refused(
+        &h,
+        &sign_in,
+        auth.state(),
+        &format!("{REDIRECT}?code={code}&state="),
+        "not the one kept for this browser",
+    );
+    assert_eq!(sign_in.open_count(), 1);
+    assert!(h.server.token_requests().is_empty());
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_token_of_another_type_than_bearer_or_dpop_is_refused() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(store.clone(), false);
+    let auth = sign_in.authorize().unwrap();
+    let back = browser(&h, &auth, None);
+    let refresh = generated("refresh-");
+    h.server.accept_refresh(&refresh);
+    let body = serde_json::json!({"access_token": generated("access-"), "token_type": "mac",
+        "refresh_token": refresh});
+    *h.server.canned_token.lock().unwrap() = Some(Canned::Answer(
+        200,
+        vec![("Content-Type", "application/json".into())],
+        body.to_string(),
+    ));
+    let error = block_on(sign_in.complete(auth.state(), &back)).unwrap_err();
+    h.saw_error(&error);
+    assert!(matches!(error, Error::Conflict(_)), "{error}");
+    assert!(error.to_string().contains("other than Bearer"), "{error}");
+    assert!(store.read("billing-refresh").unwrap().is_none());
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn the_client_secret_is_checked_before_the_sign_in_closes() {
+    let (h, sign_in) = build(
+        Arc::new(MemoryRefreshTokenStore::new()),
+        true,
+        &[API_RULE, CLIENT_SECRET_RULE],
+    );
+    let auth = sign_in.authorize().unwrap();
+    let back = browser(&h, &auth, None);
+    // The rule is cut between the start and the answer.
+    let cut = h.rules.remove("billing-client-secret").unwrap().unwrap();
+    let error = block_on(sign_in.complete(auth.state(), &back)).unwrap_err();
+    h.saw_error(&error);
+    assert!(error.to_string().contains("no egress rule lets"), "{error}");
+    assert_eq!(sign_in.open_count(), 1);
+    assert!(h.server.token_requests().is_empty());
+    // Restored, the same answer finishes the sign-in.
+    h.rules
+        .put(
+            cut.rule,
+            None,
+            "urn:agent:operator",
+            ikigai_http::egress::Approval::SingleOperator,
+        )
+        .unwrap();
+    block_on(sign_in.complete(auth.state(), &back)).unwrap();
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_state_is_long_and_new_each_time() {
+    let (_, sign_in) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        let auth = sign_in.authorize().unwrap();
+        // 16 random bytes in base64url (RFC 6749 section 10.10).
+        assert!(auth.state().len() >= 22, "{}", auth.state().len());
+        assert!(seen.insert(auth.state().to_string()));
+    }
+}
+
+#[test]
+fn the_client_scopes_are_asked_for() {
+    let (_, sign_in) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
+    let auth = sign_in.authorize().unwrap();
+    assert_eq!(
+        param(auth.url().as_str(), "scope"),
+        "invoices offline_access"
+    );
+}
+
+#[test]
+fn addresses_with_a_user_name_a_query_or_a_fragment_are_refused() {
+    let (h, _) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
+    let new = || SignIn::new(h.tokens.clone(), "billing-api").unwrap();
+    for redirect in [
+        "https://app.example.com/signed-in?next=1",
+        "https://app.example.com/signed-in#top",
+        "https://user@app.example.com/signed-in",
+        "https://user:pass@app.example.com/signed-in",
+    ] {
+        assert!(
+            new().with_authorization(AUTHORIZE_URL, redirect).is_err(),
+            "{redirect}"
+        );
+    }
+    for endpoint in [
+        "https://user@auth.example.com/oauth/authorize",
+        "https://auth.example.com/oauth/authorize#top",
+    ] {
+        assert!(
+            new().with_authorization(endpoint, REDIRECT).is_err(),
+            "{endpoint}"
+        );
+    }
+    for endpoint in [
+        "https://user@auth.example.com/oauth/device",
+        "https://user:pass@auth.example.com/oauth/device",
+        "https://auth.example.com/oauth/device#top",
+    ] {
+        assert!(new().with_device_url(endpoint).is_err(), "{endpoint}");
+    }
 }

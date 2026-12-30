@@ -140,6 +140,10 @@ pub struct Server {
     /// `no_refresh`, `refuse` (an error whose description is the server's own text,
     /// [`SERVER_TEXT`], and every value it knows) or `down`.
     pub exchange: Mutex<Option<&'static str>>,
+    /// What the token endpoint answers instead of anything else, when set.
+    pub canned_token: Mutex<Option<Canned>>,
+    /// What the device authorization endpoint answers instead, when set.
+    pub canned_device: Mutex<Option<Canned>>,
     /// Authorization codes not yet used: code, its S256 challenge and redirect address.
     granted: Mutex<Vec<(String, String, String)>>,
     api_requests: Mutex<Vec<HttpRequest>>,
@@ -184,6 +188,8 @@ impl Server {
             device_fields: Mutex::default(),
             device_busy: AtomicBool::new(false),
             exchange: Mutex::default(),
+            canned_token: Mutex::default(),
+            canned_device: Mutex::default(),
             granted: Mutex::default(),
             api_requests: Mutex::default(),
             other: Mutex::new(0),
@@ -353,12 +359,13 @@ impl Server {
                     }
                     "no_refresh" => return Ok(self.issue(Some(3600), None, "Bearer")),
                     "down" => return Err(format!("connection reset {echo}")),
-                    "busy" => {
+                    busy if busy.starts_with("busy") => {
+                        let after = busy.strip_prefix("busy:").unwrap_or("40");
                         return Ok(HttpResponse {
                             status: 503,
-                            headers: vec![("Retry-After".into(), "40".into())],
+                            headers: vec![("Retry-After".into(), after.into())],
                             body: format!("<p>{echo}</p>").into_bytes().into(),
-                        })
+                        });
                     }
                     "pending" => "authorization_pending",
                     other => other,
@@ -506,6 +513,44 @@ impl Server {
     }
 }
 
+/// An answer set by a test, for every request to one endpoint. `ECHO` in its body or
+/// headers becomes [`SERVER_TEXT`] and every value the server knows.
+#[derive(Clone, Debug)]
+pub enum Canned {
+    Answer(u16, Vec<(&'static str, String)>, String),
+    /// The transport fails, with every value in its text.
+    Down,
+}
+
+impl Server {
+    /// The canned answer for this request, when one is set; the codes and verifier the
+    /// request carries are kept for the leak checks first.
+    fn canned(
+        &self,
+        canned: &Mutex<Option<Canned>>,
+        request: &HttpRequest,
+    ) -> Option<std::result::Result<HttpResponse, String>> {
+        let canned = canned.lock().unwrap().clone()?;
+        for key in ["code", "code_verifier", "device_code"] {
+            if let Some(value) = form_value(request, key) {
+                self.codes.lock().unwrap().push(value);
+            }
+        }
+        let echo = format!("{SERVER_TEXT} {}", self.values().join(" "));
+        Some(match canned {
+            Canned::Down => Err(format!("connection reset {echo}")),
+            Canned::Answer(status, headers, body) => Ok(HttpResponse {
+                status,
+                headers: headers
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.replace("ECHO", &echo)))
+                    .collect(),
+                body: body.replace("ECHO", &echo).into_bytes().into(),
+            }),
+        })
+    }
+}
+
 /// A future that is pending once, so a caller that holds a lock across it lets the
 /// others reach the lock.
 struct YieldOnce(bool);
@@ -531,7 +576,10 @@ impl HttpTransport for Server {
             if self.slow {
                 YieldOnce(false).await;
             }
-            let answer = self.token_answer(&request);
+            let answer = match self.canned(&self.canned_token, &request) {
+                Some(answer) => answer,
+                None => self.token_answer(&request),
+            };
             self.token_requests.lock().unwrap().push(request);
             for _ in 0..self.late {
                 YieldOnce(false).await;
@@ -542,9 +590,12 @@ impl HttpTransport for Server {
             if self.slow {
                 YieldOnce(false).await;
             }
-            let answer = self.device_answer();
+            let answer = match self.canned(&self.canned_device, &request) {
+                Some(answer) => answer,
+                None => Ok(self.device_answer()),
+            };
             self.device_requests.lock().unwrap().push(request);
-            return Ok(answer);
+            return answer;
         }
         if request.url.starts_with(API_URL) {
             self.api_requests.lock().unwrap().push(request);
@@ -590,6 +641,7 @@ pub struct Harness {
     pub clock: Arc<MovingClock>,
     pub tokens: Arc<TokenSource>,
     pub log: Arc<Log>,
+    pub rules: Arc<MemoryRuleStore>,
     pub client_secret: String,
     pub plain_key: String,
     kernel: Kernel,
@@ -654,7 +706,7 @@ impl Harness {
         let log = Arc::new(Log::default());
         let kernel = Kernel::new(Arc::new(door_space(
             server.clone(),
-            store,
+            store.clone(),
             tokens.clone(),
             log.clone(),
         )));
@@ -663,6 +715,7 @@ impl Harness {
             clock,
             tokens,
             log,
+            rules: store,
             client_secret,
             plain_key,
             kernel,

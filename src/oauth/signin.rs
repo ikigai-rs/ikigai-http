@@ -1086,6 +1086,32 @@ mod tests {
     /// The two grants are kept apart: an authorization code answer whose `state` is a
     /// device sign-in's id closes nothing, and the device sign-in still waits.
     #[test]
+    fn a_device_id_is_long_and_new_each_time() {
+        let grant = Grant::RefreshToken {
+            store: Arc::new(MemoryRefreshTokenStore::new()),
+            name: "refresh".into(),
+        };
+        let client =
+            TokenClient::new("https://auth.example.com/oauth/token", "agent", grant).unwrap();
+        let tokens = TokenSource::new(
+            Arc::new(NoSecrets),
+            Arc::new(Device),
+            Arc::new(MemoryRuleStore::new()) as Arc<dyn RuleStore>,
+            Arc::new(Fixed),
+        )
+        .with_client("api", client);
+        let sign_in = SignIn::new(Arc::new(tokens), "api")
+            .unwrap()
+            .with_device_url("https://auth.example.com/oauth/device")
+            .unwrap();
+        let first = block_on(sign_in.start_device()).unwrap();
+        let second = block_on(sign_in.start_device()).unwrap();
+        // 16 random bytes in base64url.
+        assert!(first.id.len() >= 22, "{}", first.id.len());
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
     fn a_code_answer_never_closes_a_device_sign_in() {
         let grant = Grant::RefreshToken {
             store: Arc::new(MemoryRefreshTokenStore::new()),
