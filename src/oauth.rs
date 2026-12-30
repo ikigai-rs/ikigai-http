@@ -143,7 +143,7 @@ use crate::egress::{
 use crate::{HttpTransport, Method};
 
 mod signin;
-pub use signin::{DeviceSignIn, SignIn};
+pub use signin::{Authorization, DeviceSignIn, SignIn, MAX_DEVICE_INTERVAL, MAX_DEVICE_LIFETIME};
 
 /// The largest token endpoint answer read, in bytes. A token response is a few hundred.
 pub const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
@@ -204,19 +204,9 @@ pub trait RefreshTokenStore: Send + Sync {
     fn replace(&self, name: &str, old: &Secret, new: Secret) -> Result<bool>;
 
     /// Put `new` under `name`, whatever is there: what a [`SignIn`] does when a person
-    /// signed in. The default replaces a token that is there through
-    /// [`replace`](Self::replace) and fails when there is none, so a store that must hold
-    /// a first refresh token implements this.
-    fn store(&self, name: &str, new: Secret) -> Result<()> {
-        match self.read(name)? {
-            Some(old) if self.replace(name, &old, new)? => Ok(()),
-            _ => Err(Error::Unavailable(
-                "the refresh token store cannot hold a first refresh token; it must implement \
-                 RefreshTokenStore::store"
-                    .into(),
-            )),
-        }
-    }
+    /// signed in. A durable store keeps it before it answers `Ok`; an error leaves the
+    /// client stopped, and the [`SignIn`] says to repair the store and sign in again.
+    fn store(&self, name: &str, new: Secret) -> Result<()>;
 }
 
 /// A [`RefreshTokenStore`] in memory, for tests and for a host that signs in again after
@@ -1096,6 +1086,23 @@ impl fmt::Display for WireError {
 impl std::error::Error for WireError {}
 
 impl WireError {
+    /// What happened, as the end of a sentence that starts with the endpoint.
+    fn said(&self) -> String {
+        match self {
+            WireError::Address | WireError::Unsendable => {
+                "could not be asked: the request could not be built, so nothing was sent".into()
+            }
+            WireError::Redirect(status) => {
+                format!("answered a redirect (HTTP {status}), which is never followed")
+            }
+            WireError::Busy { status, .. } => format!("is busy or failing (HTTP {status})"),
+            WireError::Unreachable => "could not be reached".into(),
+            WireError::Body => {
+                "answered more than such an answer holds, or it could not be read".into()
+            }
+        }
+    }
+
     fn into_error(self, name: &str, endpoint: &str) -> Error {
         let what = match self {
             WireError::Address | WireError::Unsendable => {

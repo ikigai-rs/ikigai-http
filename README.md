@@ -525,10 +525,10 @@ let tokens = TokenSource::new(host_secrets, transport.clone(), rules.clone(), cl
 let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
 ```
 
-- **Grants in this build:** client credentials, and refresh token with rotation. The device
-  grant (RFC 8628) and the authorization code grant with PKCE are not built yet; they have an
-  item of their own. There is no implicit and no password grant (RFC 9700), and there will be
-  none.
+- **Grants in this build:** client credentials, and refresh token with rotation. A person
+  signs in for the first refresh token with the device grant (RFC 8628) or the authorization
+  code grant with PKCE (S256 only); see [Signing a person in](#signing-a-person-in-ledger-5371).
+  There is no implicit and no password grant (RFC 9700), and there will be none.
 - **The client secret's egress rule.** The client secret is sent only where exactly one rule
   lets it go: `{"authorization": "basic", "user": "<client id>"}`, `POST`, the token
   endpoint's host and path. The rule's `user` must hold the client id **in form encoding**,
@@ -565,9 +565,11 @@ let door = egress::door_space(transport, rules, Arc::new(tokens), audit);
   waits for it to end and then asks again; two requests never run at once for one client. A
   `Retry-After` it brings is still kept. After a new sign-in, a host puts the new refresh token
   in the store and calls `resume` and `forget`.
-- **Refresh tokens are the host's to keep.** A host provides a `RefreshTokenStore`: `read`, and
+- **Refresh tokens are the host's to keep.** A host provides a `RefreshTokenStore`: `read`;
   `replace(name, old, new)`, which replaces the old token with the new one in one step only if
-  it is still the old one. `MemoryRefreshTokenStore` keeps tokens in memory. **Without a
+  it is still the old one; and `store(name, new)`, which puts a signed-in person's first
+  refresh token there whatever is there (required, with no default). `MemoryRefreshTokenStore`
+  keeps tokens in memory. **Without a
   durable store, a restart loses the rotated refresh token:** the host loads the old one
   again, which the server has already seen used, so the server refuses it, the client stops,
   and a person must sign in again. A durable store's `replace` must be atomic (a
@@ -601,46 +603,81 @@ A refresh token client needs a first refresh token: a person signs in through
 `oauth::SignIn`, built over the same `Arc<TokenSource>` and the client's name. The protocol
 is `oauth2`'s; this crate carries it over your transport, checks the answer and keeps what is
 open. Neither your caller nor an error ever sees a token, a code, a verifier or a device code.
-On success the refresh token is in the client's `RefreshTokenStore` (through its new `store`
-method) and a stopped client has started again.
+On success the refresh token is in the client's `RefreshTokenStore` (through its `store`
+method), a stopped client has started again, and an access token it held for someone else is
+dropped. A token that is not a Bearer token is refused at sign-in, with the same sentence as
+for DPoP, and nothing is stored. An answer with no refresh token is refused: ask for the scope
+that brings one (often `offline_access`). When your store fails, the error says to repair it
+and sign the person in again.
 
 **A terminal host (the device grant, RFC 8628):**
 
 1. `let sign_in = SignIn::new(tokens.clone(), "billing-api")?.with_device_url("https://auth.example.com/oauth/device")?;`
-   The client must be public (no client secret).
-2. `let started = sign_in.start_device().await?;`
+   **The client must be public: a client with a client secret is refused** (`InvalidArgument`)
+   before anything is sent. Use the authorization code grant for a confidential client.
+2. `let started = sign_in.start_device().await?;` An answer is refused before it is used when
+   its `interval` is longer than `MAX_DEVICE_INTERVAL` (60 seconds), its code lives longer
+   than `MAX_DEVICE_LIFETIME` (one hour), a verification address is not `https`, or the user
+   code holds a control or text-direction character. A failure names the device
+   authorization endpoint.
 3. Show the person `started.verification_uri()`, `started.user_code()` and how long it is
    valid (`started.expires_in()`). `verification_uri_complete()` is the address with the code
-   in it, for a QR code.
-4. `sign_in.wait(&started, |d| your_runtime_sleep(d)).await?;` The library polls at the
-   server's `interval` and slows down on `slow_down`; your sleep does the waiting and your
-   clock ends it when the code expires. Dropping the future abandons the sign-in and changes
-   nothing else.
+   in it, for a QR code. Both addresses are parsed `Url`s.
+4. `sign_in.wait(&started, |d| your_runtime_sleep(d)).await?;` The library polls; your sleep
+   does the waiting and your clock ends it when the code expires, counted from
+   `start_device`. A wait is never shorter than the current interval: the server's
+   `interval`, five seconds more at each `slow_down`, and twice as long after a poll that
+   failed at the transport. A 429 or 5xx with a `Retry-After` waits at least that long (at
+   most five minutes). Each wait is at least one second and at most the time left. Dropping
+   the future abandons the sign-in and changes nothing else. A `DeviceSignIn` works only
+   with the `SignIn` that started it.
 5. On `Ok(())` the client is ready. A person who said no answers `Denied`, an expired code
    `Conflict`; start again.
 
 **A web host (the authorization code grant with PKCE, S256 only):**
 
+Start a sign-in only for a person your host has already admitted (logged in to your own
+application, say). The same advice keeps one caller from filling every open place: each
+start takes one of the `with_max_open` places until it ends or expires, so an anonymous
+caller who could start sign-ins at will could keep others from starting theirs.
+
 1. `let sign_in = SignIn::new(tokens.clone(), "billing-api")?
    .with_authorization("https://auth.example.com/oauth/authorize", "https://app.example.com/signed-in")?
    .with_issuer("https://auth.example.com", true);` The redirect is the exact address
-   registered at the server (`https`, or `http` on a loopback address for a native app). Pass
-   `true` when the server's metadata has `authorization_response_iss_parameter_supported`.
-2. `let address = sign_in.authorize()?;` and redirect the person's browser there. The
-   library generates the `state` and the PKCE verifier; the verifier stays inside `SignIn`.
-   A verifier from elsewhere goes through `authorize_with_verifier`, which checks it with
+   registered at the server (`https`, or `http` on a loopback address for a native app),
+   written as it is sent: an address the URL standard would rewrite, such as
+   `https://app.example.com` (sent as `https://app.example.com/`), is refused with the form to
+   use. Behind a proxy, build it from your public name, never from the `Host` the proxy
+   forwards. Pass `true` when the server's metadata has
+   `authorization_response_iss_parameter_supported`.
+2. `let auth = sign_in.authorize()?;` A confidential client's secret must have its egress
+   rule now; a missing one is refused here, before the person signs in. Keep `auth.state()`
+   for this browser, in a cookie that is `Secure`, `HttpOnly` and `SameSite=Lax`
+   (`Set-Cookie: signin_state=<state>; Secure; HttpOnly; SameSite=Lax; Path=/signed-in;
+   Max-Age=600`), and redirect the browser to `auth.url()`. The library generates the
+   `state` and the PKCE verifier; the verifier stays inside `SignIn`. A verifier from
+   elsewhere goes through `authorize_with_verifier`, which checks it with
    `pkce::validate_verifier` first.
-3. When the browser comes back to your redirect address, hand over the whole address it
-   came back to: `sign_in.complete(&full_request_url).await?;` It is refused (`Denied`)
-   before anything is sent when it came back to another address, its `state` is missing or
-   matches no open sign-in, or its `iss` names another server (RFC 9207). A `state` is
-   closed when it is used, so a code is exchanged once.
+3. When the browser comes back to your redirect address, hand over the `state` from its
+   cookie and the whole address it came back to:
+   `sign_in.complete(&state_from_cookie, &full_request_url).await?;` and clear the cookie.
+   It is refused (`Denied`) before anything is sent when it came back to another address,
+   a parameter appears twice, its `state` is missing or is not the one from the cookie (then
+   nothing is closed), the sign-in expired, or its `iss` names another server or comes when
+   no issuer is configured (RFC 9207). Once the `state` matches, the sign-in is closed, so a
+   code is exchanged once; a failure after that says to start the sign-in again.
 4. Show the person a page of your own saying they are signed in, or the sentence of the
    error. This crate builds no page.
 
+**Two authorization servers need two redirect addresses** when one of them sends no `iss`
+(RFC 9700, section 4.4): without `iss`, the redirect address is what tells the answers apart,
+so a mix-up attack can pass one server's answer off as the other's. Give each server its own
+redirect address and its own `SignIn`.
+
 An abandoned sign-in is forgotten after its time (the code's life for the device grant, ten
-minutes by default for the code grant, `with_code_lifetime`), and at most 16 are open at
-once (`with_max_open`); another start answers `Unavailable` until one ends.
+minutes by default for the code grant, `with_code_lifetime`), also at each new start, and at
+most 16 are open at once (`with_max_open`), checked and taken under one lock; another start
+answers `Unavailable` until one ends.
 
 ## Conformance
 

@@ -29,6 +29,10 @@ fn harness(server: Server, store: Arc<MemoryRefreshTokenStore>) -> (Harness, Sig
         name: "billing-refresh".into(),
     };
     let client = TokenClient::new(TOKEN_URL, CLIENT_ID, grant).unwrap();
+    build(server, client)
+}
+
+fn build(server: Server, client: TokenClient) -> (Harness, SignIn) {
     let h = Harness::build_with(server, RULES, |source| {
         source.with_client("billing-api", client)
     });
@@ -51,7 +55,7 @@ fn sleeper(
     let record = waits.clone();
     (waits, move |wait: Duration| {
         record.lock().unwrap().push(wait.as_secs());
-        clock.advance_secs(wait.as_secs());
+        clock.advance_millis(u64::try_from(wait.as_millis()).unwrap());
         futures::future::ready(())
     })
 }
@@ -65,7 +69,7 @@ fn a_person_signs_in_on_another_device_honoring_interval_and_slow_down() {
     );
     let started = block_on(sign_in.start_device()).unwrap();
     assert_eq!(
-        started.verification_uri(),
+        started.verification_uri().as_str(),
         "https://auth.example.com/device"
     );
     assert_eq!(started.user_code(), "WDJB-MJHT");
@@ -196,11 +200,291 @@ fn open_sign_ins_have_a_limit_and_an_abandoned_one_is_forgotten() {
     h.saw_error(&error);
     assert!(matches!(error, Error::Unavailable(_)), "{error}");
     assert_eq!(h.server.device_requests.lock().unwrap().len(), 2);
+    // A new start forgets the abandoned ones by itself.
     h.clock.advance_secs(61);
-    assert_eq!(sign_in.open_count(), 0);
     block_on(sign_in.start_device()).unwrap();
+    block_on(sign_in.start_device()).unwrap();
+    assert_eq!(sign_in.open_count(), 2);
     let (_, sleep) = sleeper(&h);
     let error = block_on(sign_in.wait(&abandoned, sleep)).unwrap_err();
     assert!(error.to_string().contains("is not open"), "{error}");
+    h.assert_nothing_seen_holds_a_value();
+}
+
+/// A server whose device authorization answer has these fields instead of its own.
+fn answering(script: &[&'static str], fields: serde_json::Value) -> Server {
+    let server = Server::signing_in(script);
+    let serde_json::Value::Object(fields) = fields else {
+        unreachable!()
+    };
+    *server.device_fields.lock().unwrap() = fields;
+    server
+}
+
+fn waits_for(server: Server) -> (Vec<u64>, std::result::Result<(), Error>, Harness) {
+    let (h, sign_in) = harness(server, Arc::new(MemoryRefreshTokenStore::new()));
+    let started = block_on(sign_in.start_device()).unwrap();
+    let (waits, sleep) = sleeper(&h);
+    let result = block_on(sign_in.wait(&started, sleep));
+    if let Err(error) = &result {
+        h.saw_error(error);
+    }
+    let waits = waits.lock().unwrap().clone();
+    (waits, result, h)
+}
+
+#[test]
+fn a_failed_poll_never_shortens_a_long_interval() {
+    // The server asks for 15 seconds; a poll that fails at the transport doubles it, and
+    // never drops it to ten (what the library does by default).
+    let (waits, result, h) = waits_for(answering(
+        &["down", "issue"],
+        serde_json::json!({"interval": 15}),
+    ));
+    result.unwrap();
+    assert_eq!(waits, vec![30]);
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_failed_poll_after_slow_down_keeps_the_longer_interval() {
+    let (waits, result, h) = waits_for(Server::signing_in(&["slow_down", "down", "issue"]));
+    result.unwrap();
+    // 5, then 10 after `slow_down`, then twice that after the failed poll.
+    assert_eq!(waits, vec![10, 20]);
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn each_wait_is_at_least_one_second() {
+    let (waits, result, _) = waits_for(answering(
+        &["pending", "issue"],
+        serde_json::json!({"interval": 0}),
+    ));
+    result.unwrap();
+    assert_eq!(waits, vec![1]);
+}
+
+#[test]
+fn each_wait_is_at_most_the_time_left() {
+    let (waits, result, h) = waits_for(answering(&[], serde_json::json!({"expires_in": 7})));
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expired before the person finished"),
+        "{error}"
+    );
+    assert_eq!(waits, vec![5, 2]);
+    // Two polls, at 0 and 5 seconds; none at the end of the code's life.
+    assert_eq!(h.server.token_requests().len(), 2);
+}
+
+#[test]
+fn a_busy_token_endpoint_is_waited_for_until_its_retry_after() {
+    let (waits, result, h) = waits_for(Server::signing_in(&["busy", "issue"]));
+    result.unwrap();
+    assert_eq!(waits, vec![40]);
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_token_endpoint_down_until_the_end_says_so() {
+    let (_, result, h) = waits_for(answering(
+        &[
+            "down", "down", "down", "down", "down", "down", "down", "down",
+        ],
+        serde_json::json!({"expires_in": 20}),
+    ));
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "conflict: the sign-in for urn:secret:billing-api expired while the token endpoint \
+         auth.example.com/oauth/token could not be reached; start again"
+    );
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn the_life_counts_from_the_start_not_from_the_wait() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(Server::signing_in(&[]), store);
+    let started = block_on(sign_in.start_device()).unwrap();
+    // The host shows the code and waits fifty seconds before it starts to poll.
+    h.clock.advance_secs(50);
+    let (waits, sleep) = sleeper(&h);
+    let error = block_on(sign_in.wait(&started, sleep)).unwrap_err();
+    assert!(error.to_string().contains("expired before"), "{error}");
+    assert_eq!(*waits.lock().unwrap(), vec![5, 5]);
+}
+
+#[test]
+fn a_sign_in_expires_inside_wait() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(Server::signing_in(&["issue"]), store.clone());
+    let started = block_on(sign_in.start_device()).unwrap();
+    // No `open_count` here: `wait` itself must see that the time ended.
+    h.clock.advance_secs(61);
+    let (_, sleep) = sleeper(&h);
+    let error = block_on(sign_in.wait(&started, sleep)).unwrap_err();
+    h.saw_error(&error);
+    assert!(error.to_string().contains("expired before"), "{error}");
+    assert!(h.server.token_requests().is_empty());
+    assert!(store.read("billing-refresh").unwrap().is_none());
+}
+
+#[test]
+fn an_answer_beyond_the_stated_maximums_is_refused_before_it_is_used() {
+    for (fields, why) in [
+        (
+            serde_json::json!({"interval": 61}),
+            "a polling interval of 61 seconds",
+        ),
+        (
+            serde_json::json!({"expires_in": 3601}),
+            "a code that lives 3601 seconds",
+        ),
+        (
+            serde_json::json!({"verification_uri": "http://auth.example.com/device"}),
+            "not an https address",
+        ),
+        (
+            serde_json::json!({"verification_uri_complete": "http://auth.example.com/device?c=1"}),
+            "not an https address",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{202E}MJHT"}),
+            "text-direction character",
+        ),
+        (serde_json::json!({"user_code": "WDJB\nMJHT"}), "control"),
+    ] {
+        let (h, sign_in) = harness(
+            answering(&[], fields),
+            Arc::new(MemoryRefreshTokenStore::new()),
+        );
+        let error = block_on(sign_in.start_device()).unwrap_err();
+        h.saw_error(&error);
+        assert!(error.to_string().contains(why), "{error}");
+        assert_eq!(sign_in.open_count(), 0);
+        h.assert_nothing_seen_holds_a_value();
+    }
+}
+
+#[test]
+fn both_verification_addresses_are_returned_as_parsed() {
+    let (h, sign_in) = harness(
+        answering(
+            &[],
+            serde_json::json!({"verification_uri_complete": "https://auth.example.com/device?user_code=WDJB-MJHT"}),
+        ),
+        Arc::new(MemoryRefreshTokenStore::new()),
+    );
+    let started = block_on(sign_in.start_device()).unwrap();
+    assert_eq!(started.verification_uri().scheme(), "https");
+    let complete = started.verification_uri_complete().unwrap();
+    assert_eq!(complete.scheme(), "https");
+    assert_eq!(complete.query(), Some("user_code=WDJB-MJHT"));
+    h.saw(format!("{started:?}"));
+}
+
+#[test]
+fn the_second_limit_check_after_the_device_answer() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(Server::signing_in(&[]).slow(), store);
+    let sign_in = sign_in.with_max_open(1);
+    // Both pass the first check before either answer arrives; only one may open.
+    let (a, b) = block_on(futures::future::join(
+        sign_in.start_device(),
+        sign_in.start_device(),
+    ));
+    assert_eq!(h.server.device_requests.lock().unwrap().len(), 2);
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let error = a.err().or(b.err()).unwrap();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+    assert_eq!(sign_in.open_count(), 1);
+}
+
+#[test]
+fn a_device_sign_in_works_only_on_the_sign_in_that_started_it() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, first) = harness(Server::signing_in(&["issue"]), store);
+    let second = SignIn::new(h.tokens.clone(), "billing-api")
+        .unwrap()
+        .with_device_url(DEVICE_URL)
+        .unwrap();
+    let mine = block_on(first.start_device()).unwrap();
+    let theirs = block_on(second.start_device()).unwrap();
+    let (_, sleep) = sleeper(&h);
+    let error = block_on(second.wait(&mine, &sleep)).unwrap_err();
+    assert!(error.to_string().contains("is not open"), "{error}");
+    // Neither was touched.
+    assert_eq!(first.open_count(), 1);
+    assert_eq!(second.open_count(), 1);
+    block_on(first.wait(&mine, &sleep)).unwrap();
+    drop(theirs);
+}
+
+#[test]
+fn a_client_with_a_secret_is_refused_by_the_device_grant() {
+    let grant = Grant::RefreshToken {
+        store: Arc::new(MemoryRefreshTokenStore::new()),
+        name: "billing-refresh".into(),
+    };
+    let client = TokenClient::new(TOKEN_URL, CLIENT_ID, grant)
+        .unwrap()
+        .with_client_secret("billing-client-secret");
+    let (h, sign_in) = build(Server::signing_in(&[]), client);
+    let error = block_on(sign_in.start_device()).unwrap_err();
+    h.saw_error(&error);
+    assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
+    assert!(error.to_string().contains("for public clients"), "{error}");
+    assert!(h.server.device_requests.lock().unwrap().is_empty());
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_failure_at_the_device_address_names_that_address() {
+    let (h, sign_in) = harness(
+        Server::signing_in(&[]),
+        Arc::new(MemoryRefreshTokenStore::new()),
+    );
+    h.server
+        .device_busy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = block_on(sign_in.start_device()).unwrap_err();
+    h.saw_error(&error);
+    assert_eq!(
+        error.to_string(),
+        "unavailable: the device authorization endpoint auth.example.com/oauth/device is busy \
+         or failing (HTTP 503), for urn:secret:billing-api; no sign-in started; try again later"
+    );
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_token_that_is_not_bearer_is_refused_at_a_device_sign_in() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(Server::signing_in(&["dpop"]), store.clone());
+    let started = block_on(sign_in.start_device()).unwrap();
+    let (_, sleep) = sleeper(&h);
+    let error = block_on(sign_in.wait(&started, sleep)).unwrap_err();
+    h.saw_error(&error);
+    assert!(error.to_string().contains("requires DPoP"), "{error}");
+    assert!(store.read("billing-refresh").unwrap().is_none());
+}
+
+#[test]
+fn a_device_answer_with_no_refresh_token_is_refused() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(Server::signing_in(&["no_refresh"]), store.clone());
+    let started = block_on(sign_in.start_device()).unwrap();
+    let (_, sleep) = sleeper(&h);
+    let error = block_on(sign_in.wait(&started, sleep)).unwrap_err();
+    h.saw_error(&error);
+    assert!(
+        error.to_string().contains("issued no refresh token"),
+        "{error}"
+    );
+    assert!(store.read("billing-refresh").unwrap().is_none());
     h.assert_nothing_seen_holds_a_value();
 }

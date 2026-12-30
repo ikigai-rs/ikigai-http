@@ -90,8 +90,11 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   answer for urn:secret:billing-api was refused: it came back to another address than the
   registered redirect", "the person declined the sign-in for urn:secret:billing-api, so no
   refresh token was granted", "the sign-in for urn:secret:billing-api expired before the
-  person finished it; start again"). The device grant's user code and address are for the
-  host to show; this crate builds no page.
+  person finished it; start again"). A refusal after the sign-in closed says to start it
+  again, and one about the host's own store says to repair it first. The device grant's
+  user code and address are for the host to show: the address is always `https`, and a user
+  code with a control or text-direction character (which could reorder or hide what a
+  person reads) is refused. This crate builds no page.
 - **Documentation**: `README.md`, this file, contributor guidance and Rust API documentation,
   read on GitHub, in an editor or through rustdoc.
 - **Endpoint descriptions**: the titles and summaries of the eight method endpoints and the

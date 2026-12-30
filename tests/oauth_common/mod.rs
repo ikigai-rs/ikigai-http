@@ -29,6 +29,8 @@ pub const TOKEN_URL: &str = "https://auth.example.com/oauth/token";
 pub const CLIENT_ID: &str = "billing-agent";
 pub const API_URL: &str = "https://api.example.com/invoices";
 pub const DEVICE_URL: &str = "https://auth.example.com/oauth/device";
+/// What the mock server writes in an error's description, besides every value it knows.
+pub const SERVER_TEXT: &str = "server-text-that-must-not-reach-anyone";
 
 pub fn generated(prefix: &str) -> String {
     let mut text = String::from(prefix);
@@ -69,6 +71,9 @@ pub struct MovingClock(AtomicU64);
 impl MovingClock {
     pub fn advance_secs(&self, secs: u64) {
         self.0.fetch_add(secs * 1000, Ordering::SeqCst);
+    }
+    pub fn advance_millis(&self, millis: u64) {
+        self.0.fetch_add(millis, Ordering::SeqCst);
     }
 }
 
@@ -127,6 +132,14 @@ pub struct Server {
     /// Device codes, authorization codes and verifiers this server handed out or saw.
     pub codes: Mutex<Vec<String>>,
     pub device_requests: Mutex<Vec<HttpRequest>>,
+    /// Fields that replace the device authorization answer's own.
+    pub device_fields: Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// The device authorization endpoint answers 503 with this `Retry-After` when set.
+    pub device_busy: AtomicBool,
+    /// How the authorization code exchange answers instead of issuing: `dpop`,
+    /// `no_refresh`, `refuse` (an error whose description is the server's own text,
+    /// [`SERVER_TEXT`], and every value it knows) or `down`.
+    pub exchange: Mutex<Option<&'static str>>,
     /// Authorization codes not yet used: code, its S256 challenge and redirect address.
     granted: Mutex<Vec<(String, String, String)>>,
     api_requests: Mutex<Vec<HttpRequest>>,
@@ -168,6 +181,9 @@ impl Server {
             script: Mutex::default(),
             codes: Mutex::default(),
             device_requests: Mutex::default(),
+            device_fields: Mutex::default(),
+            device_busy: AtomicBool::new(false),
+            exchange: Mutex::default(),
             granted: Mutex::default(),
             api_requests: Mutex::default(),
             other: Mutex::new(0),
@@ -332,6 +348,18 @@ impl Server {
                 };
                 let error = match step {
                     "issue" => return Ok(self.issue_refreshable()),
+                    "dpop" => {
+                        return Ok(self.issue(Some(3600), Some(generated("refresh-")), "DPoP"))
+                    }
+                    "no_refresh" => return Ok(self.issue(Some(3600), None, "Bearer")),
+                    "down" => return Err(format!("connection reset {echo}")),
+                    "busy" => {
+                        return Ok(HttpResponse {
+                            status: 503,
+                            headers: vec![("Retry-After".into(), "40".into())],
+                            body: format!("<p>{echo}</p>").into_bytes().into(),
+                        })
+                    }
                     "pending" => "authorization_pending",
                     other => other,
                 };
@@ -344,6 +372,24 @@ impl Server {
                 if form_value(request, "grant_type").as_deref() == Some("authorization_code") =>
             {
                 let code = form_value(request, "code").unwrap_or_default();
+                match *self.exchange.lock().unwrap() {
+                    Some("dpop") => {
+                        return Ok(self.issue(Some(3600), Some(generated("refresh-")), "DPoP"))
+                    }
+                    Some("no_refresh") => return Ok(self.issue(Some(3600), None, "Bearer")),
+                    Some("down") => return Err(format!("connection reset {echo}")),
+                    Some("refuse") => {
+                        return Ok(Self::json(
+                            400,
+                            serde_json::json!({
+                                "error": "invalid_request",
+                                "error_description": format!("{SERVER_TEXT} {code} {echo}"),
+                            })
+                            .to_string(),
+                        ))
+                    }
+                    _ => {}
+                }
                 let verifier = form_value(request, "code_verifier").unwrap_or_default();
                 self.codes.lock().unwrap().push(verifier.clone());
                 let redirect = form_value(request, "redirect_uri").unwrap_or_default();
@@ -437,19 +483,26 @@ impl Server {
     /// The device authorization endpoint (RFC 8628 section 3.2): a code good for 60
     /// seconds, polled every 5.
     fn device_answer(&self) -> HttpResponse {
+        if self.device_busy.load(Ordering::SeqCst) {
+            return HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: Vec::new().into(),
+            };
+        }
         let device_code = generated("device-");
         self.codes.lock().unwrap().push(device_code.clone());
-        Self::json(
-            200,
-            serde_json::json!({
-                "device_code": device_code,
-                "user_code": "WDJB-MJHT",
-                "verification_uri": "https://auth.example.com/device",
-                "expires_in": 60,
-                "interval": 5,
-            })
-            .to_string(),
-        )
+        let mut answer = serde_json::json!({
+            "device_code": device_code,
+            "user_code": "WDJB-MJHT",
+            "verification_uri": "https://auth.example.com/device",
+            "expires_in": 60,
+            "interval": 5,
+        });
+        for (key, value) in self.device_fields.lock().unwrap().iter() {
+            answer[key] = value.clone();
+        }
+        Self::json(200, answer.to_string())
     }
 }
 
@@ -486,6 +539,9 @@ impl HttpTransport for Server {
             return answer;
         }
         if request.url == DEVICE_URL {
+            if self.slow {
+                YieldOnce(false).await;
+            }
             let answer = self.device_answer();
             self.device_requests.lock().unwrap().push(request);
             return Ok(answer);
@@ -550,7 +606,7 @@ const API_RULE: &str = r#"{"id": "billing-api-read", "secret": "urn:secret:billi
 const QUERY_RULE: &str = r#"{"id": "billing-api-query", "secret": "urn:secret:billing-api",
     "placement": {"query": "access_token"}, "host": "api.example.com",
     "methods": ["GET"], "path": "/invoices"}"#;
-const CLIENT_SECRET_RULE: &str = r#"{"id": "billing-client-secret", "secret":
+pub const CLIENT_SECRET_RULE: &str = r#"{"id": "billing-client-secret", "secret":
     "urn:secret:billing-client-secret", "placement": {"authorization": "basic", "user":
     "billing-agent"}, "host": "auth.example.com", "methods": ["POST"], "path": "/oauth/token"}"#;
 const PLAIN_RULE: &str = r#"{"id": "plain-key", "secret": "urn:secret:plain-key",

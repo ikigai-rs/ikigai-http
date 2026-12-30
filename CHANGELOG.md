@@ -5,16 +5,28 @@
 Added how a person signs in, so that the first refresh token exists (ledger #5371), behind
 the `oauth` feature:
 
-- `oauth::SignIn::start_device` and `wait`: the device grant (RFC 8628) for terminals. The
-  host shows the address and the code and waits with its own sleep and clock; the library
-  honors `interval` and `slow_down` and stops at the end of the code's life.
+- `oauth::SignIn::start_device` and `wait`: the device grant (RFC 8628) for terminals, for
+  public clients only (a client with a client secret is refused). The host shows the
+  address and the code and waits with its own sleep and clock. A wait is never shorter than
+  the current interval (the server's, `slow_down`, or doubled after a failed poll), honors a
+  `Retry-After`, is at least one second and at most the time left; the code's life counts
+  from `start_device`. An answer with an `interval` over `MAX_DEVICE_INTERVAL` (60 s), a
+  life over `MAX_DEVICE_LIFETIME` (1 h), a verification address that is not `https`, or a
+  user code with a control or text-direction character is refused. The verification
+  addresses are returned as parsed `Url`s.
 - `oauth::SignIn::authorize` and `complete`: the authorization code grant with PKCE, S256
-  only. `complete` checks the exact redirect address, `state` against an open sign-in (used
-  once) and `iss` (RFC 9207) before the code is exchanged. `authorize_with_verifier` takes a
+  only. `authorize` answers an `oauth::Authorization` with the address and the `state`;
+  `complete(state, address)` takes the `state` the host kept for the browser and refuses
+  another before it closes anything. It checks the exact redirect address, repeated
+  parameters, expiry and `iss` (RFC 9207) before the code is exchanged, once. A redirect
+  address the URL standard would rewrite is refused when configured. A client secret
+  without its egress rule is refused at `authorize`. `authorize_with_verifier` takes a
   verifier from elsewhere after `pkce::validate_verifier`.
-- Both put the refresh token in the client's store and start a stopped client again. Open
-  sign-ins expire and have a limit (16 by default).
-- `oauth::RefreshTokenStore` gains `store`, a provided method; `MemoryRefreshTokenStore`
+- Both put the refresh token in the client's store, start a stopped client again and drop
+  a held access token. A token that is not Bearer, or an answer with no refresh token, is
+  refused. Open sign-ins expire and have a limit (16 by default), checked and taken under
+  one lock.
+- `oauth::RefreshTokenStore` gains `store`, a required method. `MemoryRefreshTokenStore`
   implements it. The `oauth` feature now turns on `pkce`, and links `chrono` (already in the
   graph through `oauth2`).
 
@@ -49,8 +61,8 @@ protocol is `oauth2` 5.0.0 with default features off.
   once however many callers ask at once; every other name passes to the host's source.
 - `oauth::TokenClient` holds the token endpoint (an exact `https` URL), the client id, the
   name of the client secret and the scopes. Grants: `Grant::ClientCredentials` and
-  `Grant::RefreshToken` with rotation. No implicit or password grant. The device and
-  authorization code grants are not in this release.
+  `Grant::RefreshToken` with rotation. No implicit or password grant. (A person signs in
+  with the device or authorization code grant through `oauth::SignIn`, ledger #5371.)
 - A client secret is sent as the Basic password only where exactly one egress rule lets it
   go to the token endpoint. A token request follows no redirect; its body and answer never
   reach an error, a log line or a caller.
