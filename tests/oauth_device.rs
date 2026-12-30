@@ -257,6 +257,52 @@ fn a_failed_poll_after_slow_down_keeps_the_longer_interval() {
     h.assert_nothing_seen_holds_a_value();
 }
 
+/// The person approves while the network is down for 320 of the code's 600 seconds: the
+/// wait doubles after each failed poll up to a minute, so the sign-in still ends in
+/// success soon after the network comes back (ledger #5371, third round, number 1).
+#[test]
+fn a_person_who_approves_during_a_long_failure_is_noticed_after_it() {
+    let server = answering(&["down"], serde_json::json!({"expires_in": 600}));
+    let (h, sign_in) = harness(server, Arc::new(MemoryRefreshTokenStore::new()));
+    let started = block_on(sign_in.start_device()).unwrap();
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let elapsed = Arc::new(Mutex::new(0u64));
+    let sleep = {
+        let (waits, elapsed) = (waits.clone(), elapsed.clone());
+        let (clock, server) = (h.clock.clone(), h.server.clone());
+        move |wait: Duration| {
+            assert!(!wait.is_zero(), "a wait of zero");
+            let millis = u64::try_from(wait.as_millis()).unwrap();
+            waits.lock().unwrap().push(wait.as_secs());
+            clock.advance_millis(millis);
+            let mut elapsed = elapsed.lock().unwrap();
+            *elapsed += millis;
+            // Down until 320 seconds; the person approved meanwhile.
+            let step = if *elapsed < 320_000 { "down" } else { "issue" };
+            *server.script.lock().unwrap() = [step].into_iter().collect();
+            futures::future::ready(())
+        }
+    };
+    block_on(sign_in.wait(&started, sleep)).unwrap();
+    assert_eq!(*waits.lock().unwrap(), vec![10, 20, 40, 60, 60, 60, 60, 60]);
+    assert_eq!(*elapsed.lock().unwrap(), 370_000);
+    assert_eq!(sign_in.open_count(), 0);
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
+fn a_failed_poll_never_shortens_an_interval_longer_than_a_minute() {
+    // 60 s, then 65 after `slow_down`: a failed poll keeps 65 rather than doubling past
+    // the minute or dropping to it.
+    let (waits, result, h) = waits_for(answering(
+        &["slow_down", "down", "down", "issue"],
+        serde_json::json!({"interval": 60, "expires_in": 600}),
+    ));
+    result.unwrap();
+    assert_eq!(waits, vec![65, 65, 65]);
+    h.assert_nothing_seen_holds_a_value();
+}
+
 #[test]
 fn each_wait_is_at_least_one_second() {
     let (waits, result, _) = waits_for(answering(

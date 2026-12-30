@@ -8,7 +8,8 @@ the `oauth` feature:
 - `oauth::SignIn::start_device` and `wait`: the device grant (RFC 8628) for terminals, for
   public clients only (a client with a client secret is refused). The host shows the
   address and the code and waits with its own sleep and clock. A wait is never shorter than
-  the current interval (the server's, `slow_down`, or doubled after a failed poll), honors a
+  the current interval (the server's, `slow_down`, or doubled after a failed poll up to a
+  minute, so an approval during a long network failure is noticed soon after), honors a
   `Retry-After`, is at least one second and at most the time left; the code's life counts
   from `start_device`. An answer with an `interval` over `MAX_DEVICE_INTERVAL` (60 s), a
   life over `MAX_DEVICE_LIFETIME` (1 h), a verification address that is not `https`, or a

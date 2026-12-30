@@ -701,7 +701,9 @@ impl SignIn {
     ///
     /// The library polls; this crate decides each wait. A wait is never shorter than the
     /// current interval: the server's `interval`, five seconds more at each `slow_down`,
-    /// and twice as long after a poll that failed at the transport. A 429 or 5xx with a
+    /// and twice as long after a poll that failed at the transport, up to a minute (an
+    /// interval already longer stays as it is), so a person who approves while the network
+    /// is down is noticed soon after it comes back. A 429 or 5xx with a
     /// `Retry-After` (at most five minutes) waits at least that long. Each wait is at least
     /// one second and at most the time left.
     ///
@@ -745,8 +747,22 @@ impl SignIn {
         let pace = {
             let clock = clock.clone();
             let polls = polls.clone();
+            // (the library's last interval, the interval kept here). The library's is read
+            // only for what `slow_down` added to it; the one kept here doubles after a
+            // failed poll up to `MAX_DEVICE_INTERVAL`, and never gets shorter.
+            let kept = Mutex::new((response.interval(), response.interval()));
             move |interval: Duration| {
-                let mut wait = interval.max(MIN_POLL_WAIT);
+                let mut wait = {
+                    let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
+                    let (last, mine) = *kept;
+                    let next = if polls.last_failure().is_some() {
+                        mine.max(mine.saturating_mul(2).min(MAX_DEVICE_INTERVAL))
+                    } else {
+                        mine.saturating_add(interval.saturating_sub(last))
+                    };
+                    *kept = (interval, next);
+                    next.max(MIN_POLL_WAIT)
+                };
                 if let Some(busy) = polls.take_busy() {
                     wait = wait.max(busy.min(MAX_RETRY_AFTER));
                 }
@@ -755,10 +771,9 @@ impl SignIn {
         };
         let answer: std::result::Result<BasicTokenResponse, _> = oauth
             .exchange_device_access_token(&response)
-            // The library's interval: the server's, five seconds more at each `slow_down`,
-            // and doubled after a failed poll. Without this it drops to at most ten
-            // seconds after a failed poll, below an `interval` or `slow_down` that was longer.
-            .set_max_backoff_interval(Duration::MAX)
+            // The library doubles its interval after a failed poll, to at most this; `pace`
+            // keeps its own, so this only keeps the library's from growing without end.
+            .set_max_backoff_interval(MAX_DEVICE_LIFETIME)
             .set_time_fn(move || {
                 let millis = i64::try_from(clock.now().0).unwrap_or(i64::MAX);
                 chrono::Utc

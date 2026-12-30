@@ -627,7 +627,8 @@ and sign the person in again.
    does the waiting and your clock ends it when the code expires, counted from
    `start_device`. A wait is never shorter than the current interval: the server's
    `interval`, five seconds more at each `slow_down`, and twice as long after a poll that
-   failed at the transport. A 429 or 5xx with a `Retry-After` waits at least that long (at
+   failed at the transport, up to a minute (a longer interval stays as it is), so a person
+   who approves while the network is down is noticed soon after it is back. A 429 or 5xx with a `Retry-After` waits at least that long (at
    most five minutes). Each wait is at least one second and at most the time left. Dropping
    the future abandons the sign-in and changes nothing else. A `DeviceSignIn` works only
    with the `SignIn` that started it.
