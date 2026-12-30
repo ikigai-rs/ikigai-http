@@ -76,11 +76,27 @@ struct DeviceOpen {
 }
 
 /// The open sign-ins: the two grants are kept apart, so an answer for one can never
-/// close the other. The limit counts both.
+/// close the other. The limit counts both, and the device sign-ins being waited on.
 #[derive(Default)]
 struct Open {
     codes: BTreeMap<String, CodeOpen>,
     devices: BTreeMap<String, DeviceOpen>,
+    /// Device sign-ins a host is waiting on now: out of `devices`, still counted.
+    waiting: usize,
+}
+
+/// A device sign-in being waited on: it holds its place in the limit, and gives it back
+/// when the wait ends or the host drops it.
+struct Waiting<'a>(&'a Mutex<Open>);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut open = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        open.waiting -= 1;
+    }
 }
 
 impl Open {
@@ -91,7 +107,7 @@ impl Open {
     }
 
     fn len(&self) -> usize {
-        self.codes.len() + self.devices.len()
+        self.codes.len() + self.devices.len() + self.waiting
     }
 }
 
@@ -296,13 +312,15 @@ impl SignIn {
     }
 
     /// At most this many sign-ins are open at once; another start is refused until one
-    /// ends or its time runs out. 16 by default.
+    /// ends or its time runs out. 16 by default. A device sign-in counts from
+    /// [`SignIn::start_device`] until its [`SignIn::wait`] ends or is dropped.
     pub fn with_max_open(mut self, max_open: usize) -> Self {
         self.max_open = max_open;
         self
     }
 
-    /// How many sign-ins are open now, after forgetting those whose time ended.
+    /// How many sign-ins are open now, after forgetting those whose time ended: those
+    /// started and not yet finished, and the device sign-ins being waited on.
     pub fn open_count(&self) -> usize {
         let now = self.env().now();
         let mut open = self.open();
@@ -707,8 +725,10 @@ impl SignIn {
     /// `Retry-After` (at most five minutes) waits at least that long. Each wait is at least
     /// one second and at most the time left.
     ///
-    /// The sign-in is taken out of the open ones when the wait starts: a host that drops
-    /// this future leaves nothing behind, and the client is not touched. On success the
+    /// The sign-in is taken out of the open ones when the wait starts, so it is waited on
+    /// once, and still counts against [`SignIn::with_max_open`] until the wait ends. A host
+    /// that drops this future gives its place back and leaves nothing else behind; the
+    /// client is not touched. On success the
     /// refresh token is in the store and the client has started again.
     pub async fn wait<S, F>(&self, started: &DeviceSignIn, sleep: S) -> Result<()>
     where
@@ -716,7 +736,12 @@ impl SignIn {
         F: Future<Output = ()>,
     {
         let name = self.name.clone();
-        let entry = self.open().devices.remove(&started.id);
+        let entry = {
+            let mut open = self.open();
+            let entry = open.devices.remove(&started.id);
+            open.waiting += usize::from(entry.is_some());
+            entry
+        };
         let Some(DeviceOpen {
             response,
             until: end,
@@ -727,6 +752,9 @@ impl SignIn {
                  already being waited on, or was started by another SignIn; start again"
             )));
         };
+        // Taken out of the open ones, so it cannot be waited on twice, and still counted
+        // until this wait ends or is dropped.
+        let _place = Waiting(&self.open);
         let now = self.env().now();
         if end <= now {
             return Err(expired(&name));

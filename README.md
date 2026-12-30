@@ -629,8 +629,9 @@ and sign the person in again.
    `interval`, five seconds more at each `slow_down`, and twice as long after a poll that
    failed at the transport, up to a minute (a longer interval stays as it is), so a person
    who approves while the network is down is noticed soon after it is back. A 429 or 5xx with a `Retry-After` waits at least that long (at
-   most five minutes). Each wait is at least one second and at most the time left. Dropping
-   the future abandons the sign-in and changes nothing else. A `DeviceSignIn` works only
+   most five minutes). Each wait is at least one second and at most the time left. A sign-in
+   being waited on still counts against `with_max_open`. Dropping the future abandons the
+   sign-in, gives its place back and changes nothing else. A `DeviceSignIn` works only
    with the `SignIn` that started it.
 5. On `Ok(())` the client is ready. A person who said no answers `Denied`, an expired code
    `Conflict`; start again.
@@ -678,7 +679,11 @@ redirect address and its own `SignIn`.
 An abandoned sign-in is forgotten after its time (the code's life for the device grant, ten
 minutes by default for the code grant, `with_code_lifetime`), also at each new start, and at
 most 16 are open at once (`with_max_open`), checked and taken under one lock; another start
-answers `Unavailable` until one ends.
+answers `Unavailable` until one ends. A device sign-in counts from `start_device` until its
+`wait` ends or is dropped, so the limit holds for a host that waits at once.
+
+One `SignIn` holds one person's token under the client's name, so a second person who signs
+in through it replaces the first; a host with many people needs one client for each of them.
 
 ## Conformance
 

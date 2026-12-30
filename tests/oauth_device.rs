@@ -213,6 +213,35 @@ fn open_sign_ins_have_a_limit_and_an_abandoned_one_is_forgotten() {
     h.assert_nothing_seen_holds_a_value();
 }
 
+/// A device sign-in that a host is waiting on counts against the limit until the wait ends
+/// or is dropped (ledger #5371, third round, number 2).
+#[test]
+fn a_sign_in_being_waited_on_counts_against_the_limit() {
+    let (h, sign_in) = harness(
+        Server::signing_in(&[]),
+        Arc::new(MemoryRefreshTokenStore::new()),
+    );
+    let sign_in = sign_in.with_max_open(1);
+    let started = block_on(sign_in.start_device()).unwrap();
+    let never = |_: Duration| futures::future::pending::<()>();
+    let mut waiting = Box::pin(sign_in.wait(&started, never));
+    assert!((&mut waiting).now_or_never().is_none());
+    assert_eq!(sign_in.open_count(), 1);
+    let error = block_on(sign_in.start_device()).unwrap_err();
+    h.saw_error(&error);
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+    assert_eq!(h.server.device_requests.lock().unwrap().len(), 1);
+    // Dropped: the place is given back.
+    drop(waiting);
+    assert_eq!(sign_in.open_count(), 0);
+    let again = block_on(sign_in.start_device()).unwrap();
+    // A wait that ends gives the place back too.
+    let (_, sleep) = sleeper(&h);
+    block_on(sign_in.wait(&again, sleep)).unwrap_err();
+    assert_eq!(sign_in.open_count(), 0);
+    h.assert_nothing_seen_holds_a_value();
+}
+
 /// A server whose device authorization answer has these fields instead of its own.
 fn answering(script: &[&'static str], fields: serde_json::Value) -> Server {
     let server = Server::signing_in(script);
