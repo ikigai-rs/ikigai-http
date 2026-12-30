@@ -651,7 +651,9 @@ caller who could start sign-ins at will could keep others from starting theirs.
    registered at the server (`https`, or `http` on a loopback address for a native app),
    written as it is sent: an address the URL standard would rewrite, such as
    `https://app.example.com` (sent as `https://app.example.com/`), is refused with the form to
-   use. Behind a proxy, build it from your public name, never from the `Host` the proxy
+   use. The authorization endpoint may carry its own parameters (`audience`, `prompt`), but
+   none that the request sets (`REQUEST_PARAMETERS`: `state`, `redirect_uri`,
+   `code_challenge_method` and the others), which would then appear twice. Behind a proxy, build it from your public name, never from the `Host` the proxy
    forwards. Pass `true` when the server's metadata has
    `authorization_response_iss_parameter_supported`.
 2. `let auth = sign_in.authorize()?;` A confidential client's secret must have its egress

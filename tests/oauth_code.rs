@@ -671,6 +671,44 @@ fn the_client_scopes_are_asked_for() {
 }
 
 #[test]
+fn an_authorization_endpoint_may_not_set_what_the_request_sets() {
+    let (h, _) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
+    let new = || SignIn::new(h.tokens.clone(), "billing-api").unwrap();
+    for name in [
+        "response_type",
+        "client_id",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "redirect_uri",
+        "scope",
+    ] {
+        let error = new()
+            .with_authorization(&format!("{AUTHORIZE_URL}?{name}=x"), REDIRECT)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
+        assert!(
+            error.to_string().contains(&format!("has {name},")),
+            "{error}"
+        );
+    }
+    // Its own parameters still go through, once each.
+    let sign_in = new()
+        .with_authorization(
+            &format!("{AUTHORIZE_URL}?audience=https%3A%2F%2Fapi.example.com&prompt=consent"),
+            REDIRECT,
+        )
+        .unwrap();
+    let auth = sign_in.authorize().unwrap();
+    let url = auth.url();
+    assert_eq!(param(url.as_str(), "audience"), "https://api.example.com");
+    assert_eq!(param(url.as_str(), "prompt"), "consent");
+    for name in ["state", "redirect_uri", "code_challenge_method"] {
+        assert_eq!(url.query_pairs().filter(|(k, _)| k == name).count(), 1);
+    }
+}
+
+#[test]
 fn addresses_with_a_user_name_a_query_or_a_fragment_are_refused() {
     let (h, _) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
     let new = || SignIn::new(h.tokens.clone(), "billing-api").unwrap();

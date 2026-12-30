@@ -145,7 +145,7 @@ use crate::{HttpTransport, Method};
 mod signin;
 pub use signin::{
     Authorization, DeviceSignIn, SignIn, MAX_DEVICE_INTERVAL, MAX_DEVICE_LIFETIME,
-    MAX_USER_CODE_CHARS,
+    MAX_USER_CODE_CHARS, REQUEST_PARAMETERS,
 };
 
 /// The largest token endpoint answer read, in bytes. A token response is a few hundred.

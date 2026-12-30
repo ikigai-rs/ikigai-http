@@ -22,7 +22,9 @@ the `oauth` feature:
   `complete(state, address)` takes the `state` the host kept for the browser and refuses
   another before it closes anything. It checks the exact redirect address, repeated
   parameters, expiry and `iss` (RFC 9207) before the code is exchanged, once. A redirect
-  address the URL standard would rewrite is refused when configured. A client secret
+  address the URL standard would rewrite is refused when configured, and so is an
+  authorization endpoint whose query holds a parameter the request sets
+  (`REQUEST_PARAMETERS`). A client secret
   without its egress rule is refused at `authorize`. `authorize_with_verifier` takes a
   verifier from elsewhere after `pkce::validate_verifier`.
 - Both put the refresh token in the client's store, start a stopped client again and drop

@@ -62,6 +62,17 @@ pub const MAX_DEVICE_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest life a device authorization answer may give its code (`expires_in`); a
 /// longer one is refused before it is used.
 pub const MAX_DEVICE_LIFETIME: Duration = Duration::from_secs(3600);
+/// The parameters an authorization request sets itself, which the authorization endpoint's
+/// own query may not hold.
+pub const REQUEST_PARAMETERS: &[&str] = &[
+    "response_type",
+    "client_id",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "redirect_uri",
+    "scope",
+];
 /// The longest user code a device authorization answer may give; RFC 8628 section 6.1
 /// suggests far shorter ones.
 pub const MAX_USER_CODE_CHARS: usize = 64;
@@ -267,8 +278,25 @@ impl SignIn {
     /// `/`, a host in capitals is lowered, a default port is dropped) is refused, with the
     /// form to register and configure instead. A server that compares redirect addresses
     /// exactly would refuse the changed one.
+    ///
+    /// The authorization endpoint may carry parameters of its own in its query (`audience`,
+    /// `prompt`), but none that the request itself sets ([`REQUEST_PARAMETERS`]): the
+    /// request would then hold that parameter twice.
     pub fn with_authorization(mut self, authorize_url: &str, redirect: &str) -> Result<Self> {
-        self.authorize_url = Some(https_url("authorize_url", authorize_url)?);
+        let endpoint = https_url("authorize_url", authorize_url)?;
+        if let Some((name, _)) = endpoint
+            .query_pairs()
+            .find(|(name, _)| REQUEST_PARAMETERS.contains(&name.as_ref()))
+        {
+            return Err(Error::InvalidArgument {
+                name: "authorize_url".into(),
+                detail: format!(
+                    "the authorization endpoint's query has {name}, which the sign-in sets \
+                     itself; remove it from the address"
+                ),
+            });
+        }
+        self.authorize_url = Some(endpoint);
         let invalid = |detail: String| Error::InvalidArgument {
             name: "redirect".into(),
             detail,
