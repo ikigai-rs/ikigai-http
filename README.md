@@ -630,7 +630,8 @@ and sign the person in again.
    `interval`, five seconds more at each `slow_down`, and twice as long after a poll that
    failed at the transport, up to a minute (a longer interval stays as it is), so a person
    who approves while the network is down is noticed soon after it is back. A 429 or 5xx with a `Retry-After` waits at least that long (at
-   most five minutes). Each wait is at least one second and at most the time left. A sign-in
+   most five minutes). Each wait is at least one second and at most the time left. A
+   redirect at the token endpoint ends the wait at once (`Denied`). A sign-in
    being waited on still counts against `with_max_open`. Dropping the future abandons the
    sign-in, gives its place back and changes nothing else. A `DeviceSignIn` works only
    with the `SignIn` that started it.

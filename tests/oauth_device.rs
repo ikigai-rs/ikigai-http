@@ -413,6 +413,31 @@ fn the_client_scopes_are_asked_for_at_the_device_endpoint() {
 }
 
 #[test]
+fn a_redirect_at_the_token_endpoint_ends_the_wait_at_once() {
+    let store = Arc::new(MemoryRefreshTokenStore::new());
+    let (h, sign_in) = harness(Server::signing_in(&[]), store.clone());
+    let started = block_on(sign_in.start_device()).unwrap();
+    *h.server.canned_token.lock().unwrap() = Some(Canned::Answer(
+        307,
+        vec![("Location", "https://elsewhere.example.net/token".into())],
+        String::new(),
+    ));
+    let (waits, sleep) = sleeper(&h);
+    let error = block_on(sign_in.wait(&started, sleep)).unwrap_err();
+    h.saw_error(&error);
+    assert_eq!(
+        error.to_string(),
+        "denied: the token endpoint auth.example.com/oauth/token answered a redirect (HTTP 307), \
+         which is never followed, for urn:secret:billing-api; start the sign-in again"
+    );
+    assert!(waits.lock().unwrap().is_empty());
+    assert_eq!(h.server.token_requests().len(), 1);
+    assert_eq!(sign_in.open_count(), 0);
+    assert!(store.read("billing-refresh").unwrap().is_none());
+    h.assert_nothing_seen_holds_a_value();
+}
+
+#[test]
 fn a_token_endpoint_down_until_the_end_says_so() {
     let (_, result, h) = waits_for(answering(
         &[

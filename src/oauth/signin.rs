@@ -23,9 +23,11 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use chrono::TimeZone;
+use futures_util::future::Either;
 use ikigai_core::{Clock, Error, Result, Time};
 use oauth2::basic::{BasicClient, BasicErrorResponseType, BasicTokenResponse, BasicTokenType};
 use oauth2::{
@@ -732,7 +734,8 @@ impl SignIn {
     /// interval already longer stays as it is), so a person who approves while the network
     /// is down is noticed soon after it comes back. A 429 or 5xx with a
     /// `Retry-After` (at most five minutes) waits at least that long. Each wait is at least
-    /// one second and at most the time left.
+    /// one second and at most the time left. A redirect at the token endpoint, which
+    /// another poll cannot mend, ends the wait at once.
     ///
     /// The sign-in is taken out of the open ones when the wait starts, so it is waited on
     /// once, and still counts against [`SignIn::with_max_open`] until the wait ends. A host
@@ -803,10 +806,20 @@ impl SignIn {
                 if let Some(busy) = polls.take_busy() {
                     wait = wait.max(busy.min(MAX_RETRY_AFTER));
                 }
-                sleep(wait.min(until(clock.now(), end)))
+                if polls.stopped() {
+                    // A failure that another poll cannot mend: `stop` below ends the wait.
+                    return Either::Right(futures_util::future::pending());
+                }
+                Either::Left(sleep(wait.min(until(clock.now(), end))))
             }
         };
-        let answer: std::result::Result<BasicTokenResponse, _> = oauth
+        // The library retries every failed poll; one that cannot be mended (a redirect, a
+        // request that cannot be built) ends the wait here instead, at once.
+        let stop = futures_util::future::poll_fn(|_| match polls.take_stop() {
+            Some(wire) => Poll::Ready(wire),
+            None => Poll::Pending,
+        });
+        let library = oauth
             .exchange_device_access_token(&response)
             // The library doubles its interval after a failed poll, to at most this; `pace`
             // keeps its own, so this only keeps the library's from growing without end.
@@ -823,8 +836,21 @@ impl SignIn {
                 &http,
                 pace,
                 Some(until(now, end).saturating_sub(Duration::from_millis(1))),
-            )
-            .await;
+            );
+        let answer: std::result::Result<BasicTokenResponse, _> =
+            match futures_util::future::select(std::pin::pin!(library), std::pin::pin!(stop)).await
+            {
+                Either::Left((answer, _)) => answer,
+                Either::Right((wire, _)) => {
+                    return Err(wire_error(
+                        wire,
+                        "the token endpoint",
+                        &endpoint,
+                        &name,
+                        "start the sign-in again",
+                    ))
+                }
+            };
         let response = answer.map_err(|error| match error {
             RequestTokenError::ServerResponse(answer) => match answer.error() {
                 DeviceCodeErrorResponseType::AccessDenied => declined(&name),
@@ -933,11 +959,25 @@ struct PollState {
     busy: Mutex<Option<Duration>>,
     /// How the last poll failed at the transport, when it did.
     failed: Mutex<Option<String>>,
+    /// A failure another poll cannot mend, which ends the wait.
+    stop: Mutex<Option<WireError>>,
 }
 
 impl PollState {
     fn take_busy(&self) -> Option<Duration> {
         self.busy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+    fn stopped(&self) -> bool {
+        self.stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+    fn take_stop(&self) -> Option<WireError> {
+        self.stop
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
@@ -976,6 +1016,19 @@ impl<'c> AsyncHttpClient<'c> for PollWire {
             let failed = match &answer {
                 Ok(_) => None,
                 Err(error) => {
+                    let lasting = match error {
+                        WireError::Redirect(status) => Some(WireError::Redirect(*status)),
+                        WireError::Address => Some(WireError::Address),
+                        WireError::Unsendable => Some(WireError::Unsendable),
+                        _ => None,
+                    };
+                    if lasting.is_some() {
+                        *self
+                            .state
+                            .stop
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = lasting;
+                    }
                     if let WireError::Busy {
                         wait: Some(wait), ..
                     } = error

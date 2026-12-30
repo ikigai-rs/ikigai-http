@@ -10,7 +10,8 @@ the `oauth` feature:
   address and the code and waits with its own sleep and clock. A wait is never shorter than
   the current interval (the server's, `slow_down`, or doubled after a failed poll up to a
   minute, so an approval during a long network failure is noticed soon after), honors a
-  `Retry-After`, is at least one second and at most the time left; the code's life counts
+  `Retry-After`, is at least one second and at most the time left, and ends at once on a
+  redirect; the code's life counts
   from `start_device`. An answer with an `interval` over `MAX_DEVICE_INTERVAL` (60 s), a
   life over `MAX_DEVICE_LIFETIME` (1 h), a verification address that is not `https`, or a
   user code that is empty, over `MAX_USER_CODE_CHARS` (64) or not visible ASCII and spaces
