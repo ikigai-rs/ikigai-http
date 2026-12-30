@@ -54,6 +54,8 @@ fn sleeper(
     let clock = h.clock.clone();
     let record = waits.clone();
     (waits, move |wait: Duration| {
+        // A wait of zero is a poll with no gap: the wait must have ended before then.
+        assert!(!wait.is_zero(), "a wait of zero");
         record.lock().unwrap().push(wait.as_secs());
         clock.advance_millis(u64::try_from(wait.as_millis()).unwrap());
         futures::future::ready(())
