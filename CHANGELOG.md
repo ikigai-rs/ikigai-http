@@ -13,7 +13,8 @@ the `oauth` feature:
   `Retry-After`, is at least one second and at most the time left; the code's life counts
   from `start_device`. An answer with an `interval` over `MAX_DEVICE_INTERVAL` (60 s), a
   life over `MAX_DEVICE_LIFETIME` (1 h), a verification address that is not `https`, or a
-  user code with a control or text-direction character is refused. The verification
+  user code that is empty, over `MAX_USER_CODE_CHARS` (64) or not visible ASCII and spaces
+  is refused. The verification
   addresses are returned as parsed `Url`s.
 - `oauth::SignIn::authorize` and `complete`: the authorization code grant with PKCE, S256
   only. `authorize` answers an `oauth::Authorization` with the address and the `state`;

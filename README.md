@@ -618,7 +618,8 @@ and sign the person in again.
 2. `let started = sign_in.start_device().await?;` An answer is refused before it is used when
    its `interval` is longer than `MAX_DEVICE_INTERVAL` (60 seconds), its code lives longer
    than `MAX_DEVICE_LIFETIME` (one hour), a verification address is not `https`, or the user
-   code holds a control or text-direction character. A failure names the device
+   code is empty, longer than `MAX_USER_CODE_CHARS` (64), or holds a character other than
+   visible ASCII or a space. A failure names the device
    authorization endpoint.
 3. Show the person `started.verification_uri()`, `started.user_code()` and how long it is
    valid (`started.expires_in()`). `verification_uri_complete()` is the address with the code

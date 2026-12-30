@@ -143,7 +143,10 @@ use crate::egress::{
 use crate::{HttpTransport, Method};
 
 mod signin;
-pub use signin::{Authorization, DeviceSignIn, SignIn, MAX_DEVICE_INTERVAL, MAX_DEVICE_LIFETIME};
+pub use signin::{
+    Authorization, DeviceSignIn, SignIn, MAX_DEVICE_INTERVAL, MAX_DEVICE_LIFETIME,
+    MAX_USER_CODE_CHARS,
+};
 
 /// The largest token endpoint answer read, in bytes. A token response is a few hundred.
 pub const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;

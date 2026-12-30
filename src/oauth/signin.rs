@@ -60,6 +60,9 @@ pub const MAX_DEVICE_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest life a device authorization answer may give its code (`expires_in`); a
 /// longer one is refused before it is used.
 pub const MAX_DEVICE_LIFETIME: Duration = Duration::from_secs(3600);
+/// The longest user code a device authorization answer may give; RFC 8628 section 6.1
+/// suggests far shorter ones.
+pub const MAX_USER_CODE_CHARS: usize = 64;
 /// The shortest wait between two polls of the token endpoint, whatever the server says.
 const MIN_POLL_WAIT: Duration = Duration::from_secs(1);
 
@@ -190,7 +193,8 @@ impl DeviceSignIn {
     pub fn verification_uri_complete(&self) -> Option<&Url> {
         self.verification_uri_complete.as_ref()
     }
-    /// The code the person types there. It holds no control or text-direction character.
+    /// The code the person types there: one to [`MAX_USER_CODE_CHARS`] characters, each
+    /// visible ASCII or a space.
     pub fn user_code(&self) -> &str {
         &self.user_code
     }
@@ -606,7 +610,8 @@ impl SignIn {
     /// Only a public client (one without a client secret) signs in this way. An answer
     /// whose `interval` is longer than [`MAX_DEVICE_INTERVAL`], whose code lives longer
     /// than [`MAX_DEVICE_LIFETIME`], whose verification addresses are not `https`, or
-    /// whose user code holds a control or text-direction character is refused.
+    /// whose user code is empty, longer than [`MAX_USER_CODE_CHARS`], or holds a
+    /// character other than visible ASCII or a space is refused.
     pub async fn start_device(&self) -> Result<DeviceSignIn> {
         let name = self.name.clone();
         let device_url = self
@@ -688,10 +693,14 @@ impl SignIn {
             .map(|uri| address(uri.secret()))
             .transpose()?;
         let user_code = response.user_code().secret();
-        if user_code.is_empty() || user_code.chars().any(unreadable) {
-            return Err(unusable(
-                "a user code that is empty or holds a control or text-direction character".into(),
-            ));
+        if user_code.is_empty()
+            || user_code.len() > MAX_USER_CODE_CHARS
+            || !user_code.bytes().all(readable)
+        {
+            return Err(unusable(format!(
+                "a user code that is empty, longer than {MAX_USER_CODE_CHARS} characters, or \
+                 holds a character other than visible ASCII or a space"
+            )));
         }
         let start = DeviceSignIn {
             id: CsrfToken::new_random().secret().clone(),
@@ -907,14 +916,11 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-/// A character that must not reach a person's screen in a user code: a control
-/// character, or one that changes the direction of the text around it.
-fn unreadable(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
+/// A byte a user code may hold: visible ASCII or a space. Anything else could break a
+/// line, hide itself or reorder what a person reads (a control, a line separator, a
+/// zero-width or a text-direction character), or be mistaken for another letter.
+fn readable(byte: u8) -> bool {
+    byte == b' ' || byte.is_ascii_graphic()
 }
 
 // ---------------------------------------------------------------------------------

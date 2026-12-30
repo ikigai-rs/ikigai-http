@@ -478,37 +478,80 @@ fn an_answer_beyond_the_stated_maximums_is_refused_before_it_is_used() {
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{202E}MJHT"}),
-            "text-direction character",
+            "visible ASCII",
         ),
-        (serde_json::json!({"user_code": "WDJB\nMJHT"}), "control"),
+        (
+            serde_json::json!({"user_code": "WDJB\nMJHT"}),
+            "visible ASCII",
+        ),
         (serde_json::json!({"user_code": ""}), "empty"),
         (
+            serde_json::json!({"user_code": "WDJB\u{2028}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{2029}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{200B}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{2060}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{FEFF}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{00AD}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{E0041}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "WDJB\u{00E9}MJHT"}),
+            "visible ASCII",
+        ),
+        (
+            serde_json::json!({"user_code": "W".repeat(65)}),
+            "longer than 64",
+        ),
+        (
+            serde_json::json!({"user_code": "W".repeat(60_000)}),
+            "longer than 64",
+        ),
+        (
             serde_json::json!({"user_code": "WDJB\u{061C}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{200E}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{200F}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{2066}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{2067}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{2068}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
         (
             serde_json::json!({"user_code": "WDJB\u{2069}MJHT"}),
-            "text-direction",
+            "visible ASCII",
         ),
     ] {
         let (h, sign_in) = harness(
@@ -521,6 +564,17 @@ fn an_answer_beyond_the_stated_maximums_is_refused_before_it_is_used() {
         assert_eq!(sign_in.open_count(), 0);
         h.assert_nothing_seen_holds_a_value();
     }
+}
+
+#[test]
+fn a_user_code_of_64_visible_characters_and_spaces_is_accepted() {
+    let code = format!("{} {}", "W".repeat(31), "~".repeat(32));
+    let (_, sign_in) = harness(
+        answering(&[], serde_json::json!({"user_code": code})),
+        Arc::new(MemoryRefreshTokenStore::new()),
+    );
+    let started = block_on(sign_in.start_device()).unwrap();
+    assert_eq!(started.user_code(), code);
 }
 
 #[test]

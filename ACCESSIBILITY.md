@@ -93,8 +93,9 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   person finished it; start again"). A refusal after the sign-in closed says to start it
   again, and one about the host's own store says to repair it first. The device grant's
   user code and address are for the host to show: the address is always `https`, and a user
-  code with a control or text-direction character (which could reorder or hide what a
-  person reads) is refused. This crate builds no page.
+  code is at most 64 characters of visible ASCII or spaces; anything else (a control, a line
+  separator, a zero-width or text-direction character, which could break, hide or reorder
+  what a person reads) is refused. This crate builds no page.
 - **Documentation**: `README.md`, this file, contributor guidance and Rust API documentation,
   read on GitHub, in an editor or through rustdoc.
 - **Endpoint descriptions**: the titles and summaries of the eight method endpoints and the
