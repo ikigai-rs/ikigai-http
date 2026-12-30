@@ -612,6 +612,9 @@ impl SignIn {
                         .into(),
                     )
                 }
+                RequestTokenError::ServerResponse(answer) if dpop_error(answer.error()) => {
+                    needs_dpop(&name, client)
+                }
                 RequestTokenError::ServerResponse(_) => Error::Denied(
                     format!(
                         "the authorization server at {endpoint} refused the code exchange for \
@@ -882,6 +885,9 @@ impl SignIn {
         let response = answer.map_err(|error| match error {
             RequestTokenError::ServerResponse(answer) => match answer.error() {
                 DeviceCodeErrorResponseType::AccessDenied => declined(&name),
+                DeviceCodeErrorResponseType::Basic(code) if dpop_error(code) => {
+                    needs_dpop(&name, client)
+                }
                 DeviceCodeErrorResponseType::ExpiredToken => match polls.last_failure() {
                     Some(failed) => Error::Conflict(format!(
                         "the sign-in for urn:secret:{name} expired while the token endpoint \
@@ -959,6 +965,12 @@ impl SignIn {
         self.tokens.forget(name).await;
         Ok(())
     }
+}
+
+/// The error codes a server that requires DPoP answers (RFC 9449 sections 7.1 and 8).
+fn dpop_error(code: &BasicErrorResponseType) -> bool {
+    matches!(code, BasicErrorResponseType::Extension(code)
+        if code == "use_dpop_nonce" || code == "invalid_dpop_proof")
 }
 
 /// Two `state` values compared without stopping at the first difference.

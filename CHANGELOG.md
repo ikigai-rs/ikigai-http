@@ -29,7 +29,8 @@ the `oauth` feature:
   verifier from elsewhere after `pkce::validate_verifier`.
 - Both put the refresh token in the client's store, start a stopped client again and drop
   a held access token. A token that is not Bearer, or an answer with no refresh token, is
-  refused. Open sign-ins expire and have a limit (16 by default), checked and taken under
+  refused, and a server that answers `use_dpop_nonce` or `invalid_dpop_proof` is named as
+  requiring DPoP. Open sign-ins expire and have a limit (16 by default), checked and taken under
   one lock; a device sign-in being waited on counts until its wait ends or is dropped.
 - `oauth::RefreshTokenStore` gains `store`, a required method. `MemoryRefreshTokenStore`
   implements it. The `oauth` feature now turns on `pkce`, and links `chrono` (already in the

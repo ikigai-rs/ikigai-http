@@ -720,3 +720,27 @@ fn a_device_answer_with_no_refresh_token_is_refused() {
     assert!(store.read("billing-refresh").unwrap().is_none());
     h.assert_nothing_seen_holds_a_value();
 }
+
+#[test]
+fn a_server_that_answers_a_dpop_error_is_named_at_a_device_sign_in() {
+    for code in ["use_dpop_nonce", "invalid_dpop_proof"] {
+        let (h, sign_in) = harness(
+            Server::signing_in(&[]),
+            Arc::new(MemoryRefreshTokenStore::new()),
+        );
+        let started = block_on(sign_in.start_device()).unwrap();
+        *h.server.canned_token.lock().unwrap() = Some(Canned::Answer(
+            400,
+            vec![("Content-Type", "application/json".into())],
+            serde_json::json!({ "error": code }).to_string(),
+        ));
+        let (_, sleep) = sleeper(&h);
+        let error = block_on(sign_in.wait(&started, sleep)).unwrap_err();
+        h.saw_error(&error);
+        assert!(
+            error.to_string().contains("requires DPoP"),
+            "{code}: {error}"
+        );
+        h.assert_nothing_seen_holds_a_value();
+    }
+}

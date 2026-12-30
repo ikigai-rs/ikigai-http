@@ -740,3 +740,24 @@ fn addresses_with_a_user_name_a_query_or_a_fragment_are_refused() {
         assert!(new().with_device_url(endpoint).is_err(), "{endpoint}");
     }
 }
+
+#[test]
+fn a_server_that_answers_a_dpop_error_is_named_at_sign_in() {
+    for code in ["use_dpop_nonce", "invalid_dpop_proof"] {
+        let (h, sign_in) = harness(Arc::new(MemoryRefreshTokenStore::new()), false);
+        let auth = sign_in.authorize().unwrap();
+        let back = browser(&h, &auth, None);
+        *h.server.canned_token.lock().unwrap() = Some(Canned::Answer(
+            400,
+            vec![("Content-Type", "application/json".into())],
+            serde_json::json!({ "error": code }).to_string(),
+        ));
+        let error = block_on(sign_in.complete(auth.state(), &back)).unwrap_err();
+        h.saw_error(&error);
+        assert!(
+            error.to_string().contains("requires DPoP"),
+            "{code}: {error}"
+        );
+        h.assert_nothing_seen_holds_a_value();
+    }
+}
