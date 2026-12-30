@@ -18,6 +18,28 @@ the `oauth` feature:
   implements it. The `oauth` feature now turns on `pkce`, and links `chrono` (already in the
   graph through `oauth2`).
 
+The egress door's scan is faster, yields while it reads, and finds more spellings (ledger
+#5347).
+
+- The scan finds the places a spelling of the secret can start with a table of the bytes
+  one can start with, and tries there only the needles that can start so, without
+  allocating. A numeric reference or `\u{...}` is read once per place, and a run of
+  leading zeros once per scan. On an 11th-gen Intel Core i7-11800H, release build, 8 MiB
+  of ordinary JSON: 133 ms to 47 ms under `echo: refuse`, 267 ms to 96 ms under
+  `echo: redact`; a body repeating the secret's first character, 1.9 s to 141 ms and
+  3.8 s to 289 ms. A test compares it with the old scan on 5,000 random bodies.
+- The scan of an answer yields to the executor every 131,072 steps (a character tried at
+  a place, a byte of digits read, or 16 bytes passed over), and can stop inside a long
+  run of zeros, so other work runs on the thread; the longest stretch measured on any
+  body is 8 ms. It needs no runtime and does the same on `wasm32`, where it lets other
+  tasks on the one thread run between pieces; it does not run any faster there.
+- More spellings are found: decimal and hex HTML references with any number of leading
+  zeros and without their semicolon (also when digits follow, as in `&#x2d4f`, read as
+  `-` and `4f`), `&AMP;` and HTML's other named references to ASCII characters
+  (`&commat;`, `&bsol;`, ...), `\xNN` and `\u{...}`. An answer that holds one of these is
+  now refused or redacted where it was passed before.
+- A test shows that error text with a backtick inside the value is scrubbed.
+
 Added an OAuth 2 client behind the `oauth` feature, off by default (ledger #4245): access
 tokens the egress door places, obtained and renewed through the host's transport. The
 protocol is `oauth2` 5.0.0 with default features off.

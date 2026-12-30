@@ -458,6 +458,10 @@ impl HttpTransport for Client {
 
 // The rules: the same store a host mounts `egress::rule_space` over, so rule edits
 // (approved by a second person) take effect on the next use.
+// A rule put straight into a `RuleStore`, as here, cuts no golden thread: on a kernel
+// without a clock, a "no egress rule names" failure cached before this put stays until
+// the host cuts `urn:http:egress:rule-set:secret:github-token` itself. A rule written
+// through `egress::rule_space` cuts it.
 let rules = Arc::new(MemoryRuleStore::new());
 rules.put(
     Rule::from_json(br#"{"id": "github-api-read", "secret": "urn:secret:github-token",
