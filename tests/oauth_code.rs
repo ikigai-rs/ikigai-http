@@ -480,7 +480,7 @@ fn a_store_that_fails_says_what_the_host_must_do() {
         error.to_string(),
         "unavailable: the person signed in for urn:secret:billing-api, but the host's refresh \
          token store failed to keep the refresh token (RefreshTokenStore::store answered an \
-         error), so the client was not started; repair the store, then sign the person in again"
+         error), so the client was not changed; repair the store, then sign the person in again"
     );
     h.assert_nothing_seen_holds_a_value();
 }

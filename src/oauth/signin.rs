@@ -951,7 +951,7 @@ impl SignIn {
                 Error::Unavailable(format!(
                     "the person signed in for urn:secret:{name}, but the host's refresh token \
                      store failed to keep the refresh token (RefreshTokenStore::store answered \
-                     an error), so the client was not started; repair the store, then sign the \
+                     an error), so the client was not changed; repair the store, then sign the \
                      person in again"
                 ))
             })?;

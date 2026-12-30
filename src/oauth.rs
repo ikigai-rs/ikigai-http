@@ -207,8 +207,9 @@ pub trait RefreshTokenStore: Send + Sync {
     fn replace(&self, name: &str, old: &Secret, new: Secret) -> Result<bool>;
 
     /// Put `new` under `name`, whatever is there: what a [`SignIn`] does when a person
-    /// signed in. A durable store keeps it before it answers `Ok`; an error leaves the
-    /// client stopped, and the [`SignIn`] says to repair the store and sign in again.
+    /// signed in. A durable store keeps it before it answers `Ok`; on an error the client
+    /// is not changed (a stopped client stays stopped, a running one keeps the earlier
+    /// person's token), and the [`SignIn`] says to repair the store and sign in again.
     fn store(&self, name: &str, new: Secret) -> Result<()>;
 }
 
