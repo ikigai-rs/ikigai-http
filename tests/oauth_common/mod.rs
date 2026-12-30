@@ -28,6 +28,9 @@ use ikigai_http::{base64, HttpRequest, HttpResponse, HttpTransport};
 pub const TOKEN_URL: &str = "https://auth.example.com/oauth/token";
 pub const CLIENT_ID: &str = "billing-agent";
 pub const API_URL: &str = "https://api.example.com/invoices";
+pub const DEVICE_URL: &str = "https://auth.example.com/oauth/device";
+/// What the mock server writes in an error's description, besides every value it knows.
+pub const SERVER_TEXT: &str = "server-text-that-must-not-reach-anyone";
 
 pub fn generated(prefix: &str) -> String {
     let mut text = String::from(prefix);
@@ -69,6 +72,9 @@ impl MovingClock {
     pub fn advance_secs(&self, secs: u64) {
         self.0.fetch_add(secs * 1000, Ordering::SeqCst);
     }
+    pub fn advance_millis(&self, millis: u64) {
+        self.0.fetch_add(millis, Ordering::SeqCst);
+    }
 }
 
 impl Clock for MovingClock {
@@ -91,6 +97,11 @@ pub enum Mode {
     /// An error response with this status and code; its description echoes every value
     /// the server knows, so a test can see that none reaches an error.
     Fail(u16, &'static str),
+    /// A server for sign-ins: the device authorization endpoint, and a token endpoint
+    /// whose device grant answers from the script, one step per poll (`pending`,
+    /// `slow_down`, `access_denied`, `expired_token`, `issue`; `pending` once it runs out).
+    /// Refresh tokens it issues rotate as in `Rotate`.
+    SignIn,
     /// HTTP 307 to another host.
     Redirect,
     /// HTTP 200 that is not JSON.
@@ -116,6 +127,25 @@ pub struct Server {
     /// Refresh tokens the server accepts once.
     refresh_live: Mutex<Vec<String>>,
     token_requests: Mutex<Vec<HttpRequest>>,
+    /// The device grant's answers, one per poll.
+    pub script: Mutex<std::collections::VecDeque<&'static str>>,
+    /// Device codes, authorization codes and verifiers this server handed out or saw.
+    pub codes: Mutex<Vec<String>>,
+    pub device_requests: Mutex<Vec<HttpRequest>>,
+    /// Fields that replace the device authorization answer's own.
+    pub device_fields: Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// The device authorization endpoint answers 503 with this `Retry-After` when set.
+    pub device_busy: AtomicBool,
+    /// How the authorization code exchange answers instead of issuing: `dpop`,
+    /// `no_refresh`, `refuse` (an error whose description is the server's own text,
+    /// [`SERVER_TEXT`], and every value it knows) or `down`.
+    pub exchange: Mutex<Option<&'static str>>,
+    /// What the token endpoint answers instead of anything else, when set.
+    pub canned_token: Mutex<Option<Canned>>,
+    /// What the device authorization endpoint answers instead, when set.
+    pub canned_device: Mutex<Option<Canned>>,
+    /// Authorization codes not yet used: code, its S256 challenge and redirect address.
+    granted: Mutex<Vec<(String, String, String)>>,
     api_requests: Mutex<Vec<HttpRequest>>,
     other: Mutex<usize>,
     /// Token requests the transport is carrying now, and the most at one moment.
@@ -152,6 +182,15 @@ impl Server {
             refresh_issued: Mutex::default(),
             refresh_live: Mutex::default(),
             token_requests: Mutex::default(),
+            script: Mutex::default(),
+            codes: Mutex::default(),
+            device_requests: Mutex::default(),
+            device_fields: Mutex::default(),
+            device_busy: AtomicBool::new(false),
+            exchange: Mutex::default(),
+            canned_token: Mutex::default(),
+            canned_device: Mutex::default(),
+            granted: Mutex::default(),
             api_requests: Mutex::default(),
             other: Mutex::new(0),
             in_flight: AtomicUsize::new(0),
@@ -175,6 +214,12 @@ impl Server {
     }
     pub fn garbage() -> Self {
         Self::with_mode(Mode::Garbage)
+    }
+    /// A sign-in server whose device grant answers `script`.
+    pub fn signing_in(script: &[&'static str]) -> Self {
+        let server = Self::with_mode(Mode::SignIn);
+        server.script.lock().unwrap().extend(script.iter().copied());
+        server
     }
     pub fn rotating(expires_in: u64) -> Self {
         Self::with_mode(Mode::Rotate { expires_in })
@@ -233,6 +278,7 @@ impl Server {
         let mut all = self.issued();
         all.extend(self.refresh_issued());
         all.push(self.client_secret.lock().unwrap().clone());
+        all.extend(self.codes.lock().unwrap().iter().cloned());
         all
     }
 
@@ -295,7 +341,89 @@ impl Server {
                 headers: vec![("Content-Type".into(), "text/html".into())],
                 body: format!("<p>{echo}</p>").into_bytes().into(),
             },
-            Mode::Rotate { expires_in } | Mode::NoRotate { expires_in } => {
+            Mode::SignIn
+                if form_value(request, "grant_type").as_deref()
+                    == Some("urn:ietf:params:oauth:grant-type:device_code") =>
+            {
+                let known = form_value(request, "device_code")
+                    .is_some_and(|code| self.codes.lock().unwrap().contains(&code));
+                let step = if known {
+                    self.script.lock().unwrap().pop_front().unwrap_or("pending")
+                } else {
+                    "invalid_grant"
+                };
+                let error = match step {
+                    "issue" => return Ok(self.issue_refreshable()),
+                    "dpop" => {
+                        return Ok(self.issue(Some(3600), Some(generated("refresh-")), "DPoP"))
+                    }
+                    "no_refresh" => return Ok(self.issue(Some(3600), None, "Bearer")),
+                    "down" => return Err(format!("connection reset {echo}")),
+                    busy if busy.starts_with("busy") => {
+                        let after = busy.strip_prefix("busy:").unwrap_or("40");
+                        return Ok(HttpResponse {
+                            status: 503,
+                            headers: vec![("Retry-After".into(), after.into())],
+                            body: format!("<p>{echo}</p>").into_bytes().into(),
+                        });
+                    }
+                    "pending" => "authorization_pending",
+                    other => other,
+                };
+                Self::json(
+                    400,
+                    serde_json::json!({ "error": error, "error_description": echo }).to_string(),
+                )
+            }
+            Mode::SignIn
+                if form_value(request, "grant_type").as_deref() == Some("authorization_code") =>
+            {
+                let code = form_value(request, "code").unwrap_or_default();
+                match *self.exchange.lock().unwrap() {
+                    Some("dpop") => {
+                        return Ok(self.issue(Some(3600), Some(generated("refresh-")), "DPoP"))
+                    }
+                    Some("no_refresh") => return Ok(self.issue(Some(3600), None, "Bearer")),
+                    Some("down") => return Err(format!("connection reset {echo}")),
+                    Some("refuse") => {
+                        return Ok(Self::json(
+                            400,
+                            serde_json::json!({
+                                "error": "invalid_request",
+                                "error_description": format!("{SERVER_TEXT} {code} {echo}"),
+                            })
+                            .to_string(),
+                        ))
+                    }
+                    _ => {}
+                }
+                let verifier = form_value(request, "code_verifier").unwrap_or_default();
+                self.codes.lock().unwrap().push(verifier.clone());
+                let redirect = form_value(request, "redirect_uri").unwrap_or_default();
+                let mut granted = self.granted.lock().unwrap();
+                let at = granted.iter().position(|(c, challenge, r)| {
+                    *c == code
+                        && *r == redirect
+                        && ikigai_http::pkce::s256(&verifier).ok().as_ref() == Some(challenge)
+                });
+                match at {
+                    Some(at) => {
+                        granted.remove(at);
+                        drop(granted);
+                        self.issue_refreshable()
+                    }
+                    None => Self::json(
+                        400,
+                        serde_json::json!({ "error": "invalid_grant", "error_description": echo })
+                            .to_string(),
+                    ),
+                }
+            }
+            Mode::Rotate { .. } | Mode::NoRotate { .. } | Mode::SignIn => {
+                let expires_in = &match self.mode {
+                    Mode::Rotate { expires_in } | Mode::NoRotate { expires_in } => expires_in,
+                    _ => 3600,
+                };
                 let presented = form_value(request, "refresh_token").unwrap_or_default();
                 let mut live = self.refresh_live.lock().unwrap();
                 let Some(at) = live.iter().position(|t| *t == presented) else {
@@ -305,7 +433,7 @@ impl Server {
                             .to_string(),
                     ));
                 };
-                if matches!(self.mode, Mode::Rotate { .. }) {
+                if matches!(self.mode, Mode::Rotate { .. } | Mode::SignIn) {
                     live.remove(at);
                     let next = generated("refresh-");
                     live.push(next.clone());
@@ -317,6 +445,108 @@ impl Server {
                     self.issue(Some(*expires_in), None, "Bearer")
                 }
             }
+        })
+    }
+}
+
+impl Server {
+    /// An access token with a new refresh token the server accepts once.
+    fn issue_refreshable(&self) -> HttpResponse {
+        let next = generated("refresh-");
+        self.refresh_live.lock().unwrap().push(next.clone());
+        self.refresh_issued.lock().unwrap().push(next.clone());
+        self.issue(Some(3600), Some(next), "Bearer")
+    }
+
+    /// The person signs in at the authorization endpoint: answer the address the browser
+    /// comes back to, with a new code, the request's `state`, and `iss` when given.
+    pub fn authorize(&self, address: &str, iss: Option<&str>) -> String {
+        let url = url::Url::parse(address).unwrap();
+        let get = |key: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(get("response_type").as_deref(), Some("code"));
+        assert_eq!(get("code_challenge_method").as_deref(), Some("S256"));
+        let redirect = get("redirect_uri").unwrap();
+        let code = generated("code-");
+        self.codes.lock().unwrap().push(code.clone());
+        self.granted.lock().unwrap().push((
+            code.clone(),
+            get("code_challenge").unwrap(),
+            redirect.clone(),
+        ));
+        let mut back = url::Url::parse(&redirect).unwrap();
+        back.query_pairs_mut()
+            .append_pair("code", &code)
+            .append_pair("state", &get("state").unwrap());
+        if let Some(iss) = iss {
+            back.query_pairs_mut().append_pair("iss", iss);
+        }
+        back.to_string()
+    }
+
+    /// The device authorization endpoint (RFC 8628 section 3.2): a code good for 60
+    /// seconds, polled every 5.
+    fn device_answer(&self) -> HttpResponse {
+        if self.device_busy.load(Ordering::SeqCst) {
+            return HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: Vec::new().into(),
+            };
+        }
+        let device_code = generated("device-");
+        self.codes.lock().unwrap().push(device_code.clone());
+        let mut answer = serde_json::json!({
+            "device_code": device_code,
+            "user_code": "WDJB-MJHT",
+            "verification_uri": "https://auth.example.com/device",
+            "expires_in": 60,
+            "interval": 5,
+        });
+        for (key, value) in self.device_fields.lock().unwrap().iter() {
+            answer[key] = value.clone();
+        }
+        Self::json(200, answer.to_string())
+    }
+}
+
+/// An answer set by a test, for every request to one endpoint. `ECHO` in its body or
+/// headers becomes [`SERVER_TEXT`] and every value the server knows.
+#[derive(Clone, Debug)]
+pub enum Canned {
+    Answer(u16, Vec<(&'static str, String)>, String),
+    /// The transport fails, with every value in its text.
+    Down,
+}
+
+impl Server {
+    /// The canned answer for this request, when one is set; the codes and verifier the
+    /// request carries are kept for the leak checks first.
+    fn canned(
+        &self,
+        canned: &Mutex<Option<Canned>>,
+        request: &HttpRequest,
+    ) -> Option<std::result::Result<HttpResponse, String>> {
+        let canned = canned.lock().unwrap().clone()?;
+        for key in ["code", "code_verifier", "device_code"] {
+            if let Some(value) = form_value(request, key) {
+                self.codes.lock().unwrap().push(value);
+            }
+        }
+        let echo = format!("{SERVER_TEXT} {}", self.values().join(" "));
+        Some(match canned {
+            Canned::Down => Err(format!("connection reset {echo}")),
+            Canned::Answer(status, headers, body) => Ok(HttpResponse {
+                status,
+                headers: headers
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.replace("ECHO", &echo)))
+                    .collect(),
+                body: body.replace("ECHO", &echo).into_bytes().into(),
+            }),
         })
     }
 }
@@ -346,11 +576,25 @@ impl HttpTransport for Server {
             if self.slow {
                 YieldOnce(false).await;
             }
-            let answer = self.token_answer(&request);
+            let answer = match self.canned(&self.canned_token, &request) {
+                Some(answer) => answer,
+                None => self.token_answer(&request),
+            };
             self.token_requests.lock().unwrap().push(request);
             for _ in 0..self.late {
                 YieldOnce(false).await;
             }
+            return answer;
+        }
+        if request.url == DEVICE_URL {
+            if self.slow {
+                YieldOnce(false).await;
+            }
+            let answer = match self.canned(&self.canned_device, &request) {
+                Some(answer) => answer,
+                None => Ok(self.device_answer()),
+            };
+            self.device_requests.lock().unwrap().push(request);
             return answer;
         }
         if request.url.starts_with(API_URL) {
@@ -397,6 +641,7 @@ pub struct Harness {
     pub clock: Arc<MovingClock>,
     pub tokens: Arc<TokenSource>,
     pub log: Arc<Log>,
+    pub rules: Arc<MemoryRuleStore>,
     pub client_secret: String,
     pub plain_key: String,
     kernel: Kernel,
@@ -413,7 +658,7 @@ const API_RULE: &str = r#"{"id": "billing-api-read", "secret": "urn:secret:billi
 const QUERY_RULE: &str = r#"{"id": "billing-api-query", "secret": "urn:secret:billing-api",
     "placement": {"query": "access_token"}, "host": "api.example.com",
     "methods": ["GET"], "path": "/invoices"}"#;
-const CLIENT_SECRET_RULE: &str = r#"{"id": "billing-client-secret", "secret":
+pub const CLIENT_SECRET_RULE: &str = r#"{"id": "billing-client-secret", "secret":
     "urn:secret:billing-client-secret", "placement": {"authorization": "basic", "user":
     "billing-agent"}, "host": "auth.example.com", "methods": ["POST"], "path": "/oauth/token"}"#;
 const PLAIN_RULE: &str = r#"{"id": "plain-key", "secret": "urn:secret:plain-key",
@@ -461,7 +706,7 @@ impl Harness {
         let log = Arc::new(Log::default());
         let kernel = Kernel::new(Arc::new(door_space(
             server.clone(),
-            store,
+            store.clone(),
             tokens.clone(),
             log.clone(),
         )));
@@ -470,6 +715,7 @@ impl Harness {
             clock,
             tokens,
             log,
+            rules: store,
             client_secret,
             plain_key,
             kernel,

@@ -15,7 +15,7 @@ categories = ["web-programming::http-client", "wasm"]
 pkce = ["dep:sha2"]
 # The OAuth 2 client (`src/oauth.rs`, ledger #4245): access tokens the egress door
 # places, obtained and renewed through the host's transport. Off by default.
-oauth = ["dep:oauth2"]
+oauth = ["dep:oauth2", "dep:chrono", "pkce"]
 
 [dependencies]
 # 0.2.6 supplies stale offers, origin validators, and revalidated answers; 0.2.7
@@ -74,6 +74,11 @@ time = { version = "0.3.47", default-features = false, features = ["std", "parsi
 # informational, no vulnerability). `^5.0.0` is `<6`. Builds for wasm32-unknown-unknown,
 # where it turns on getrandom 0.2's `js`.
 oauth2 = { version = "5.0.0", default-features = false, optional = true }
+# The device grant's clock (ledger #5371): `oauth2` polls with a `chrono` time function, and
+# this crate hands it the host's clock instead of the wall clock. Already in the graph through
+# oauth2 (which asks for 0.4.31), so no new copy; default features off, so it never reads the
+# system clock or time zone and stays wasm-clean.
+chrono = { version = "0.4.31", default-features = false, optional = true }
 
 [dev-dependencies]
 futures = "0.3"

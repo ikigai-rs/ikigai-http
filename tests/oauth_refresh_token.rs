@@ -196,6 +196,9 @@ impl RefreshTokenStore for Raced {
     fn replace(&self, _: &str, _: &Secret, _: Secret) -> Result<bool> {
         Ok(false)
     }
+    fn store(&self, name: &str, new: Secret) -> Result<()> {
+        self.0.store(name, new)
+    }
 }
 
 #[test]

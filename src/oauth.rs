@@ -56,9 +56,11 @@
 //! never seen, the old one is spent, and the next refresh is refused. A person then signs
 //! in again. (A caller who hangs up does not cause this: see Renewal.)
 //!
-//! The device grant (RFC 8628) and the authorization code grant with PKCE are not in this
-//! build; they have an item of their own. There is no implicit and no password grant (RFC 9700 sections 2.1.2 and 2.4),
-//! and none will be added.
+//! A person signs in, so that the first refresh token exists, through [`SignIn`]: the
+//! device grant (RFC 8628) for a terminal, and the authorization code grant with PKCE
+//! (S256 only) for a web host. Both end with the refresh token in the client's
+//! [`RefreshTokenStore`] and the client started again. There is no implicit and no
+//! password grant (RFC 9700 sections 2.1.2 and 2.4), and none will be added.
 //!
 //! ## Where a refresh token is kept
 //!
@@ -140,6 +142,12 @@ use crate::egress::{
 };
 use crate::{HttpTransport, Method};
 
+mod signin;
+pub use signin::{
+    Authorization, DeviceSignIn, SignIn, MAX_DEVICE_INTERVAL, MAX_DEVICE_LIFETIME,
+    MAX_USER_CODE_CHARS, REQUEST_PARAMETERS,
+};
+
 /// The largest token endpoint answer read, in bytes. A token response is a few hundred.
 pub const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -197,6 +205,12 @@ pub trait RefreshTokenStore: Send + Sync {
     /// `old`, in one step: answer `true` when it was replaced, `false` when the stored
     /// token is no longer `old` (another user of the store refreshed with it first).
     fn replace(&self, name: &str, old: &Secret, new: Secret) -> Result<bool>;
+
+    /// Put `new` under `name`, whatever is there: what a [`SignIn`] does when a person
+    /// signed in. A durable store keeps it before it answers `Ok`; on an error the client
+    /// is not changed (a stopped client stays stopped, a running one keeps the earlier
+    /// person's token), and the [`SignIn`] says to repair the store and sign in again.
+    fn store(&self, name: &str, new: Secret) -> Result<()>;
 }
 
 /// A [`RefreshTokenStore`] in memory, for tests and for a host that signs in again after
@@ -228,6 +242,11 @@ impl MemoryRefreshTokenStore {
 }
 
 impl RefreshTokenStore for MemoryRefreshTokenStore {
+    fn store(&self, name: &str, new: Secret) -> Result<()> {
+        self.insert(name, new);
+        Ok(())
+    }
+
     fn read(&self, name: &str) -> Result<Option<Secret>> {
         let map = self
             .0
@@ -1071,6 +1090,23 @@ impl fmt::Display for WireError {
 impl std::error::Error for WireError {}
 
 impl WireError {
+    /// What happened, as the end of a sentence that starts with the endpoint.
+    fn said(&self) -> String {
+        match self {
+            WireError::Address | WireError::Unsendable => {
+                "could not be asked: the request could not be built, so nothing was sent".into()
+            }
+            WireError::Redirect(status) => {
+                format!("answered a redirect (HTTP {status}), which is never followed")
+            }
+            WireError::Busy { status, .. } => format!("is busy or failing (HTTP {status})"),
+            WireError::Unreachable => "could not be reached".into(),
+            WireError::Body => {
+                "answered more than such an answer holds, or it could not be read".into()
+            }
+        }
+    }
+
     fn into_error(self, name: &str, endpoint: &str) -> Error {
         let what = match self {
             WireError::Address | WireError::Unsendable => {

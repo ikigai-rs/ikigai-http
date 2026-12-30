@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+Added how a person signs in, so that the first refresh token exists (ledger #5371), behind
+the `oauth` feature:
+
+- `oauth::SignIn::start_device` and `wait`: the device grant (RFC 8628) for terminals, for
+  public clients only (a client with a client secret is refused). The host shows the
+  address and the code and waits with its own sleep and clock. A wait is never shorter than
+  the current interval (the server's, `slow_down`, or doubled after a failed poll up to a
+  minute, so an approval during a long network failure is noticed soon after), honors a
+  `Retry-After`, is at least one second and at most the time left, and ends at once on a
+  redirect; the code's life counts from `start_device`. An answer with an `interval` over
+  `MAX_DEVICE_INTERVAL` (60 s), a life over `MAX_DEVICE_LIFETIME` (1 h), a verification
+  address that is not `https`, or a user code that is empty, over `MAX_USER_CODE_CHARS`
+  (64) or not visible ASCII and spaces is refused. The verification addresses are returned
+  as parsed `Url`s.
+- `oauth::SignIn::authorize` and `complete`: the authorization code grant with PKCE, S256
+  only. `authorize` answers an `oauth::Authorization` with the address and the `state`;
+  `complete(state, address)` takes the `state` the host kept for the browser and refuses
+  another before it closes anything. It checks the exact redirect address, repeated
+  parameters, expiry and `iss` (RFC 9207) before the code is exchanged, once. A redirect
+  address the URL standard would rewrite is refused when configured, and so is an
+  authorization endpoint whose query holds a parameter the request sets
+  (`REQUEST_PARAMETERS`). A client secret
+  without its egress rule is refused at `authorize`. `authorize_with_verifier` takes a
+  verifier from elsewhere after `pkce::validate_verifier`.
+- Both put the refresh token in the client's store, start a stopped client again and drop
+  a held access token. A token that is not Bearer, or an answer with no refresh token, is
+  refused, and a server that answers `use_dpop_nonce` or `invalid_dpop_proof` is named as
+  requiring DPoP. Open sign-ins expire and have a limit (16 by default), checked and taken under
+  one lock; a device sign-in being waited on counts until its wait ends or is dropped.
+- `oauth::RefreshTokenStore` gains `store`, a required method. `MemoryRefreshTokenStore`
+  implements it. The `oauth` feature now turns on `pkce`, and links `chrono` (already in the
+  graph through `oauth2`).
+
 The egress door's scan is faster, yields while it reads, and finds more spellings (ledger
 #5347).
 
@@ -33,8 +66,8 @@ protocol is `oauth2` 5.0.0 with default features off.
   once however many callers ask at once; every other name passes to the host's source.
 - `oauth::TokenClient` holds the token endpoint (an exact `https` URL), the client id, the
   name of the client secret and the scopes. Grants: `Grant::ClientCredentials` and
-  `Grant::RefreshToken` with rotation. No implicit or password grant. The device and
-  authorization code grants are not in this release.
+  `Grant::RefreshToken` with rotation. No implicit or password grant. (A person signs in
+  with the device or authorization code grant through `oauth::SignIn`, ledger #5371.)
 - A client secret is sent as the Basic password only where exactly one egress rule lets it
   go to the token endpoint. A token request follows no redirect; its body and answer never
   reach an error, a log line or a caller.
