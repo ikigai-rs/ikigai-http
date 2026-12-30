@@ -654,15 +654,23 @@ caller who could start sign-ins at will could keep others from starting theirs.
    `authorization_response_iss_parameter_supported`.
 2. `let auth = sign_in.authorize()?;` A confidential client's secret must have its egress
    rule now; a missing one is refused here, before the person signs in. Keep `auth.state()`
-   for this browser, in a cookie that is `Secure`, `HttpOnly` and `SameSite=Lax`
-   (`Set-Cookie: signin_state=<state>; Secure; HttpOnly; SameSite=Lax; Path=/signed-in;
-   Max-Age=600`), and redirect the browser to `auth.url()`. The library generates the
+   for this browser, in your own session for it or in a `__Host-` cookie
+   (`Set-Cookie: __Host-signin_state=<state>; Secure; HttpOnly; SameSite=Lax; Path=/;
+   Max-Age=600`), and redirect the browser to `auth.url()`. A browser accepts a `__Host-`
+   cookie only from this exact host, with `Secure`, `Path=/` and no `Domain`; a cookie
+   without the prefix can be set for the whole domain by a page on another subdomain, which
+   then chooses the kept `state` and removes the binding to the browser. The library generates the
    `state` and the PKCE verifier; the verifier stays inside `SignIn`. A verifier from
    elsewhere goes through `authorize_with_verifier`, which checks it with
    `pkce::validate_verifier` first.
 3. When the browser comes back to your redirect address, hand over the `state` from its
    cookie and the whole address it came back to:
    `sign_in.complete(&state_from_cookie, &full_request_url).await?;` and clear the cookie.
+   Never take the kept `state` from the address that came back: doing that compiles and
+   works, and removes the protection without a word. Behind a proxy, build the address for
+   `complete` from your public name and the request's path and query; the address the proxy
+   forwards is refused as another address. A second sign-in in the same browser replaces the
+   cookie, so the first one is refused and holds its place until it expires.
    It is refused (`Denied`) before anything is sent when it came back to another address,
    a parameter appears twice, its `state` is missing or is not the one from the cookie (then
    nothing is closed), the sign-in expired, or its `iss` names another server or comes when
