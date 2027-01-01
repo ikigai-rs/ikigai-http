@@ -216,8 +216,9 @@ and range lists to 128 members (including ignored empty members). Weak `If-Range
 tags are refused; HTTP dates use `httpdate`, including obsolete input formats,
 and format as IMF-fixdate. The caller must establish that a date is a strong
 validator. Multipart assembly and conditional evaluation remain caller policy.
-`tests/vectors/range_vectors.json` pins these rules for Python and Deno; decimal
-positions are strings so JavaScript never rounds them.
+`tests/vectors/range_vectors.json` pins these rules for Rust; Python and Deno do not
+yet have copies. Decimal positions are strings so JavaScript never rounds them.
+The [HTTP rules index](docs/http-rules.md) lists the shared rules and their vector coverage.
 
 **Transport API change:** `HttpResponse::body` is now an owned `HttpBody`, and
 `HttpResponse` no longer implements `Clone`. Canned responses migrate from
