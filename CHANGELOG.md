@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.1
 
 Added how a person signs in, so that the first refresh token exists (ledger #5371), behind
 the `oauth` feature:
@@ -209,7 +209,7 @@ The 15 new cases cover which error takes precedence in a Range list and which
 If-Range dates Rust accepts. The TypeScript (`ikigai-ts`) and Python
 (`ikigai-python`) packages copy this file verbatim.
 
-## 0.9.1 (ledger #4683)
+### Content negotiation, preconditions and cached answers (ledger #4235, #4683)
 
 Added shared content negotiation and entity-tag precondition functions and
 RFC 9110 rule vectors, including bounded field parsing (ledger #4235).
